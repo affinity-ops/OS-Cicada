@@ -20,65 +20,98 @@
 /* ── ML-DSA-65 (Digital Signatures) ─────────────────────────────────────── */
 
 OqsKeyPair* oqs_ml_dsa65_keygen(void) {
-    OQS_SIG *sig = OQS_SIG_new(OQS_SIG_alg_ml_dsa_65);
-    if (!sig) return NULL;
+    OQS_SIG *sig = NULL;
+    OqsKeyPair *kp = NULL;
+    OqsKeyPair *result = NULL;
 
-    OqsKeyPair *kp = (OqsKeyPair *)calloc(1, sizeof(OqsKeyPair));
-    if (!kp) { OQS_SIG_free(sig); return NULL; }
+    sig = OQS_SIG_new(OQS_SIG_alg_ml_dsa_65);
+    if (!sig) {
+        goto cleanup;
+    }
+
+    kp = (OqsKeyPair *)calloc(1, sizeof(OqsKeyPair));
+    if (!kp) {
+        goto cleanup;
+    }
 
     kp->public_key_length = sig->length_public_key;
     kp->secret_key_length = sig->length_secret_key;
     kp->public_key = (uint8_t *)malloc(kp->public_key_length);
     kp->secret_key = (uint8_t *)malloc(kp->secret_key_length);
-
     if (!kp->public_key || !kp->secret_key) {
-        oqs_free_keypair(kp);
-        OQS_SIG_free(sig);
-        return NULL;
+        goto cleanup;
     }
 
     if (OQS_SIG_keypair(sig, kp->public_key, kp->secret_key) != OQS_SUCCESS) {
-        oqs_free_keypair(kp);
-        OQS_SIG_free(sig);
-        return NULL;
+        goto cleanup;
     }
 
-    OQS_SIG_free(sig);
-    return kp;
+    result = kp;
+    kp = NULL;
+
+cleanup:
+    if (kp != NULL) {
+        oqs_free_keypair(kp);
+    }
+    if (sig != NULL) {
+        OQS_SIG_free(sig);
+    }
+    return result;
 }
 
 OqsBuffer* oqs_ml_dsa65_sign(
     const uint8_t *message, size_t message_len,
     const uint8_t *secret_key, size_t secret_key_len
 ) {
-    OQS_SIG *sig = OQS_SIG_new(OQS_SIG_alg_ml_dsa_65);
-    if (!sig) return NULL;
+    OQS_SIG *sig = NULL;
+    OqsBuffer *buf = NULL;
+    OqsBuffer *result = NULL;
+    size_t sig_len = 0;
 
-    /* Verify key size. */
-    if (secret_key_len != sig->length_secret_key) {
-        OQS_SIG_free(sig);
-        return NULL;
+    if (!message || !secret_key) {
+        goto cleanup;
     }
 
-    OqsBuffer *buf = (OqsBuffer *)calloc(1, sizeof(OqsBuffer));
-    if (!buf) { OQS_SIG_free(sig); return NULL; }
+    sig = OQS_SIG_new(OQS_SIG_alg_ml_dsa_65);
+    if (!sig) {
+        goto cleanup;
+    }
+
+    /* Verify exact secret key length before allocating or calling liboqs. */
+    if (secret_key_len != sig->length_secret_key) {
+        goto cleanup;
+    }
+
+    buf = (OqsBuffer *)calloc(1, sizeof(OqsBuffer));
+    if (!buf) {
+        goto cleanup;
+    }
 
     buf->data = (uint8_t *)malloc(sig->length_signature);
     if (!buf->data) {
-        free(buf);
-        OQS_SIG_free(sig);
-        return NULL;
+        goto cleanup;
+    }
+    /* Track allocated size so cleanup cleanses the full buffer on failure. */
+    buf->length = sig->length_signature;
+
+    if (OQS_SIG_sign(sig, buf->data, &sig_len,
+                     message, message_len, secret_key) != OQS_SUCCESS ||
+        sig_len > sig->length_signature) {
+        goto cleanup;
     }
 
-    if (OQS_SIG_sign(sig, buf->data, &buf->length,
-                      message, message_len, secret_key) != OQS_SUCCESS) {
+    buf->length = sig_len;
+    result = buf;
+    buf = NULL;
+
+cleanup:
+    if (buf != NULL) {
         oqs_free_buffer(buf);
-        OQS_SIG_free(sig);
-        return NULL;
     }
-
-    OQS_SIG_free(sig);
-    return buf;
+    if (sig != NULL) {
+        OQS_SIG_free(sig);
+    }
+    return result;
 }
 
 int oqs_ml_dsa65_verify(
@@ -86,109 +119,179 @@ int oqs_ml_dsa65_verify(
     const uint8_t *signature, size_t signature_len,
     const uint8_t *public_key, size_t public_key_len
 ) {
-    OQS_SIG *sig = OQS_SIG_new(OQS_SIG_alg_ml_dsa_65);
-    if (!sig) return 0;
+    OQS_SIG *sig = NULL;
+    int valid = 0;
 
-    int valid = (OQS_SIG_verify(sig, message, message_len,
-                                signature, signature_len, public_key) == OQS_SUCCESS) ? 1 : 0;
+    if (!message || !signature || !public_key) {
+        goto cleanup;
+    }
 
-    OQS_SIG_free(sig);
+    sig = OQS_SIG_new(OQS_SIG_alg_ml_dsa_65);
+    if (!sig) {
+        goto cleanup;
+    }
+
+    /* Enforce exact public key length and signature length bounds before liboqs. */
+    if (public_key_len != sig->length_public_key ||
+        signature_len == 0 ||
+        signature_len > sig->length_signature) {
+        goto cleanup;
+    }
+
+    if (OQS_SIG_verify(sig, message, message_len,
+                       signature, signature_len, public_key) == OQS_SUCCESS) {
+        valid = 1;
+    }
+
+cleanup:
+    if (sig != NULL) {
+        OQS_SIG_free(sig);
+    }
     return valid;
 }
 
 /* ── ML-KEM-768 (Key Encapsulation Mechanism) ───────────────────────────── */
 
 OqsKeyPair* oqs_ml_kem768_keygen(void) {
-    OQS_KEM *kem = OQS_KEM_new(OQS_KEM_alg_ml_kem_768);
-    if (!kem) return NULL;
+    OQS_KEM *kem = NULL;
+    OqsKeyPair *kp = NULL;
+    OqsKeyPair *result = NULL;
 
-    OqsKeyPair *kp = (OqsKeyPair *)calloc(1, sizeof(OqsKeyPair));
-    if (!kp) { OQS_KEM_free(kem); return NULL; }
+    kem = OQS_KEM_new(OQS_KEM_alg_ml_kem_768);
+    if (!kem) {
+        goto cleanup;
+    }
+
+    kp = (OqsKeyPair *)calloc(1, sizeof(OqsKeyPair));
+    if (!kp) {
+        goto cleanup;
+    }
 
     kp->public_key_length = kem->length_public_key;
     kp->secret_key_length = kem->length_secret_key;
     kp->public_key = (uint8_t *)malloc(kp->public_key_length);
     kp->secret_key = (uint8_t *)malloc(kp->secret_key_length);
-
     if (!kp->public_key || !kp->secret_key) {
-        oqs_free_keypair(kp);
-        OQS_KEM_free(kem);
-        return NULL;
+        goto cleanup;
     }
 
     if (OQS_KEM_keypair(kem, kp->public_key, kp->secret_key) != OQS_SUCCESS) {
-        oqs_free_keypair(kp);
-        OQS_KEM_free(kem);
-        return NULL;
+        goto cleanup;
     }
 
-    OQS_KEM_free(kem);
-    return kp;
+    result = kp;
+    kp = NULL;
+
+cleanup:
+    if (kp != NULL) {
+        oqs_free_keypair(kp);
+    }
+    if (kem != NULL) {
+        OQS_KEM_free(kem);
+    }
+    return result;
 }
 
 OqsEncapsResult* oqs_ml_kem768_encaps(
     const uint8_t *public_key, size_t public_key_len
 ) {
-    OQS_KEM *kem = OQS_KEM_new(OQS_KEM_alg_ml_kem_768);
-    if (!kem) return NULL;
+    OQS_KEM *kem = NULL;
+    OqsEncapsResult *er = NULL;
+    OqsEncapsResult *result = NULL;
 
-    if (public_key_len != kem->length_public_key) {
-        OQS_KEM_free(kem);
-        return NULL;
+    if (!public_key) {
+        goto cleanup;
     }
 
-    OqsEncapsResult *er = (OqsEncapsResult *)calloc(1, sizeof(OqsEncapsResult));
-    if (!er) { OQS_KEM_free(kem); return NULL; }
+    kem = OQS_KEM_new(OQS_KEM_alg_ml_kem_768);
+    if (!kem) {
+        goto cleanup;
+    }
 
-    er->ciphertext = (uint8_t *)malloc(kem->length_ciphertext);
-    er->shared_secret = (uint8_t *)malloc(kem->length_shared_secret);
+    if (public_key_len != kem->length_public_key) {
+        goto cleanup;
+    }
+
+    er = (OqsEncapsResult *)calloc(1, sizeof(OqsEncapsResult));
+    if (!er) {
+        goto cleanup;
+    }
+
     er->ciphertext_length = kem->length_ciphertext;
     er->shared_secret_length = kem->length_shared_secret;
-
+    er->ciphertext = (uint8_t *)malloc(er->ciphertext_length);
+    er->shared_secret = (uint8_t *)malloc(er->shared_secret_length);
     if (!er->ciphertext || !er->shared_secret) {
-        oqs_free_encaps(er);
-        OQS_KEM_free(kem);
-        return NULL;
+        goto cleanup;
     }
 
     if (OQS_KEM_encaps(kem, er->ciphertext, er->shared_secret,
-                        public_key) != OQS_SUCCESS) {
-        oqs_free_encaps(er);
-        OQS_KEM_free(kem);
-        return NULL;
+                       public_key) != OQS_SUCCESS) {
+        goto cleanup;
     }
 
-    OQS_KEM_free(kem);
-    return er;
+    result = er;
+    er = NULL;
+
+cleanup:
+    if (er != NULL) {
+        oqs_free_encaps(er);
+    }
+    if (kem != NULL) {
+        OQS_KEM_free(kem);
+    }
+    return result;
 }
 
 OqsBuffer* oqs_ml_kem768_decaps(
     const uint8_t *ciphertext, size_t ciphertext_len,
     const uint8_t *secret_key, size_t secret_key_len
 ) {
-    OQS_KEM *kem = OQS_KEM_new(OQS_KEM_alg_ml_kem_768);
-    if (!kem) return NULL;
+    OQS_KEM *kem = NULL;
+    OqsBuffer *buf = NULL;
+    OqsBuffer *result = NULL;
 
-    OqsBuffer *buf = (OqsBuffer *)calloc(1, sizeof(OqsBuffer));
-    if (!buf) { OQS_KEM_free(kem); return NULL; }
+    if (!ciphertext || !secret_key) {
+        goto cleanup;
+    }
+
+    kem = OQS_KEM_new(OQS_KEM_alg_ml_kem_768);
+    if (!kem) {
+        goto cleanup;
+    }
+
+    /* Enforce exact ciphertext and secret key lengths before allocation or liboqs. */
+    if (ciphertext_len != kem->length_ciphertext ||
+        secret_key_len != kem->length_secret_key) {
+        goto cleanup;
+    }
+
+    buf = (OqsBuffer *)calloc(1, sizeof(OqsBuffer));
+    if (!buf) {
+        goto cleanup;
+    }
 
     buf->data = (uint8_t *)malloc(kem->length_shared_secret);
+    if (!buf->data) {
+        goto cleanup;
+    }
     buf->length = kem->length_shared_secret;
 
-    if (!buf->data) {
-        free(buf);
-        OQS_KEM_free(kem);
-        return NULL;
-    }
-
     if (OQS_KEM_decaps(kem, buf->data, ciphertext, secret_key) != OQS_SUCCESS) {
-        oqs_free_buffer(buf);
-        OQS_KEM_free(kem);
-        return NULL;
+        goto cleanup;
     }
 
-    OQS_KEM_free(kem);
-    return buf;
+    result = buf;
+    buf = NULL;
+
+cleanup:
+    if (buf != NULL) {
+        oqs_free_buffer(buf);
+    }
+    if (kem != NULL) {
+        OQS_KEM_free(kem);
+    }
+    return result;
 }
 
 /* ── Memory management ──────────────────────────────────────────────────── */

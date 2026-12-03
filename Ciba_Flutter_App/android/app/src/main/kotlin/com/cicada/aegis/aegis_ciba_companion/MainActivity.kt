@@ -487,6 +487,12 @@ class MainActivity : FlutterFragmentActivity() {
             result.error("PQ_NOT_AVAILABLE",
                 "liboqs JNI not loaded. ML-DSA-65 requires native library. " +
                 "See build instructions in MainActivity.kt.", null)
+        } catch (e: IllegalArgumentException) {
+            result.error("INVALID_ARGS", e.message ?: "Invalid ML-DSA-65 signing arguments", null)
+        } catch (e: OutOfMemoryError) {
+            result.error("PQ_OOM_ERROR", e.message ?: "Out of memory during ML-DSA-65 signing", null)
+        } catch (e: RuntimeException) {
+            result.error("PQ_SIGN_ERROR", e.message ?: "ML-DSA-65 signing failed", null)
         }
     }
 
@@ -498,6 +504,12 @@ class MainActivity : FlutterFragmentActivity() {
             result.success(nativeMlDsa65Verify(message, signature, publicKey))
         } catch (e: UnsatisfiedLinkError) {
             result.error("PQ_NOT_AVAILABLE", "liboqs JNI not loaded", null)
+        } catch (e: IllegalArgumentException) {
+            result.error("INVALID_ARGS", e.message ?: "Invalid ML-DSA-65 verification arguments", null)
+        } catch (e: OutOfMemoryError) {
+            result.error("PQ_OOM_ERROR", e.message ?: "Out of memory during ML-DSA-65 verification", null)
+        } catch (e: RuntimeException) {
+            result.error("PQ_VERIFY_ERROR", e.message ?: "ML-DSA-65 verification failed", null)
         }
     }
 
@@ -514,6 +526,10 @@ class MainActivity : FlutterFragmentActivity() {
             }
         } catch (e: UnsatisfiedLinkError) {
             result.error("PQ_NOT_AVAILABLE", "liboqs JNI not loaded", null)
+        } catch (e: OutOfMemoryError) {
+            result.error("PQ_OOM_ERROR", e.message ?: "Out of memory during ML-DSA-65 keygen", null)
+        } catch (e: RuntimeException) {
+            result.error("PQ_KEYGEN_ERROR", e.message ?: "ML-DSA-65 keygen failed", null)
         }
     }
 
@@ -532,6 +548,12 @@ class MainActivity : FlutterFragmentActivity() {
             }
         } catch (e: UnsatisfiedLinkError) {
             result.error("PQ_NOT_AVAILABLE", "liboqs JNI not loaded", null)
+        } catch (e: IllegalArgumentException) {
+            result.error("INVALID_ARGS", e.message ?: "Invalid ML-KEM-768 public key", null)
+        } catch (e: OutOfMemoryError) {
+            result.error("PQ_OOM_ERROR", e.message ?: "Out of memory during ML-KEM-768 encapsulation", null)
+        } catch (e: RuntimeException) {
+            result.error("PQ_ENCAPS_ERROR", e.message ?: "ML-KEM-768 encapsulation failed", null)
         }
     }
 
@@ -548,6 +570,12 @@ class MainActivity : FlutterFragmentActivity() {
             }
         } catch (e: UnsatisfiedLinkError) {
             result.error("PQ_NOT_AVAILABLE", "liboqs JNI not loaded", null)
+        } catch (e: IllegalArgumentException) {
+            result.error("INVALID_ARGS", e.message ?: "Invalid ML-KEM-768 decapsulation arguments", null)
+        } catch (e: OutOfMemoryError) {
+            result.error("PQ_OOM_ERROR", e.message ?: "Out of memory during ML-KEM-768 decapsulation", null)
+        } catch (e: RuntimeException) {
+            result.error("PQ_DECAPS_ERROR", e.message ?: "ML-KEM-768 decapsulation failed", null)
         }
     }
 
@@ -564,6 +592,10 @@ class MainActivity : FlutterFragmentActivity() {
             }
         } catch (e: UnsatisfiedLinkError) {
             result.error("PQ_NOT_AVAILABLE", "liboqs JNI not loaded", null)
+        } catch (e: OutOfMemoryError) {
+            result.error("PQ_OOM_ERROR", e.message ?: "Out of memory during ML-KEM-768 keygen", null)
+        } catch (e: RuntimeException) {
+            result.error("PQ_KEYGEN_ERROR", e.message ?: "ML-KEM-768 keygen failed", null)
         }
     }
 }
