@@ -428,9 +428,6 @@ func handleToolCall(w http.ResponseWriter, r *http.Request, req Request) {
 		writeError(w, req.ID, errInvalidRequest, fmt.Sprintf("blocked by %s: %s", mcpPipeRes.BlockedBy, mcpPipeRes.BlockReason))
 		return
 	}
-	if mcpResolvedTool != "" {
-		prerequisite.RecordCompletedTool(ctx, mcpCallerAgent, mcpResolvedTool)
-	}
 
 	// Server-side human approval for privileged control tools or Rule-of-Two CIBA escalation (approval.go).
 	if IsGatedTool(params.Name) || (mcpPipeRes.ForceCIBA && !isReadOnlyMCPTool(params.Name)) {
@@ -450,6 +447,9 @@ func handleToolCall(w http.ResponseWriter, r *http.Request, req Request) {
 			return
 		}
 		log.Printf("[MCP CONTROL] %s executing with operator approval", params.Name)
+	}
+	if mcpResolvedTool != "" {
+		prerequisite.RecordCompletedTool(ctx, mcpCallerAgent, mcpResolvedTool)
 	}
 
 	switch params.Name {

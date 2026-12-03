@@ -265,12 +265,11 @@ func (m *Mesh) shipCompressedBatch(batch []string) {
 	}
 	zw.Close()
 
-	// Push compressed batch to all configured peers.
-	// Each peer exposes POST /v1/gossip/receive which decompresses and applies
-	// the state updates via ReceiveGossip using LWW conflict resolution.
-	// Failures are logged and skipped — gossip is best-effort; the CRDT
-	// ensures eventual consistency once the peer recovers.
-	payload := buf.Bytes()
+	// Copy compressed bytes out of the pooled buffer before returning buf to
+	// m.bufferPool so concurrent peer POST goroutines never race with reuse.
+	raw := buf.Bytes()
+	payload := make([]byte, len(raw))
+	copy(payload, raw)
 
 	// ── PQC Hybrid Authentication (Ed25519 + ML-DSA-65) ─────────────
 	// Phase 2: Dual-sign the compressed payload. Mirrors the license

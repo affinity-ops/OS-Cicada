@@ -54,10 +54,14 @@ func ValidateOutboundURL(rawURL string, allowedDomains []string) error {
 
 	// ── 3. Domain allowlist (additional restriction, not a bypass) ──────
 	if len(allowedDomains) > 0 {
-		host := parsed.Hostname()
+		host := strings.ToLower(parsed.Hostname())
 		domainAllowed := false
 		for _, domain := range allowedDomains {
-			if strings.HasSuffix(host, domain) {
+			d := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(domain), "."))
+			if d == "" {
+				continue
+			}
+			if host == d || strings.HasSuffix(host, "."+d) {
 				domainAllowed = true
 				break
 			}

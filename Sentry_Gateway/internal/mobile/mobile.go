@@ -90,8 +90,10 @@ type PushTokenRequest struct {
 
 // HeartbeatRequest is the body of POST /v1/mobile/heartbeat.
 type HeartbeatRequest struct {
-	Ed25519Pub   string `json:"ed25519_pub"`
-	PendingCount int    `json:"offline_queue_count"`
+	Ed25519Pub       string `json:"ed25519_pub"`
+	PendingCount     int    `json:"offline_queue_count"`
+	Timestamp        string `json:"timestamp,omitempty"`         // RFC3339 UTC timestamp for PoP
+	SignatureEd25519 string `json:"signature_ed25519,omitempty"` // Ed25519 signature over "heartbeat:<pub>:<timestamp>"
 }
 
 // HeartbeatResponse is returned from POST /v1/mobile/heartbeat.
@@ -139,4 +141,13 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 func writeError(w http.ResponseWriter, msg string, code int) {
 	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+// shortPub returns a safe redacted key prefix/suffix for log lines without
+// ever panicking on short or empty strings.
+func shortPub(s string) string {
+	if len(s) <= 12 {
+		return s
+	}
+	return s[:8] + "..." + s[len(s)-4:]
 }

@@ -1934,7 +1934,12 @@ func handleAgentRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// ── 1b. Read Inbound Body with Dynamic HITL Cap ───────────────────────────
+	// ── 1b. Reject Encoded Request Bodies & Read Inbound Body ────────────────
+	// Reject non-identity Content-Encoding so upstream APIs cannot decompress a
+	// payload that bypassed raw-byte inspection layers (parser differential).
+	if rejectCompressedRequestBody(w, r) {
+		return
+	}
 	var bodyBytes []byte
 	if r.Body != nil {
 		var readErr error
@@ -2354,7 +2359,7 @@ func handleAgentRequest(w http.ResponseWriter, r *http.Request) {
 	//   Layer 7: blast_radius     (unbounded SQL/shell/batch impact estimator)
 	//   Layer 8: tx_profile       (Deontic Never-Rules + z-score/new-recipient)
 	//   Layer 9: camel_taint      (CaMeL session taint capability restriction)
-	sessionIDHdr := r.Header.Get("X-Cicada-Session-ID")
+	sessionIDHdr := resolveTaintSessionID(r)
 	taintScopeKey := taint.ScopeKey(agentID, sessionIDHdr)
 	if r.Header.Get("X-Cicada-Memory-Action") == "flush" {
 		if internalKeyOK(r) || operatorKeyOK(r) {
@@ -2411,7 +2416,7 @@ func handleAgentRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	actionSummary := r.Header.Get("X-Cicada-Action-Summary")
-	provenanceHdr := r.Header.Get("X-Cicada-Content-Provenance")
+	provenanceHdr := sanitizeClientProvenance(r)
 	agentTxProfile := loadAgentTxProfile(r.Context(), agentID)
 
 	pipeRes := pipeline.Evaluate(r.Context(), pipeline.Request{
@@ -3044,7 +3049,8 @@ func handleAgentRequest(w http.ResponseWriter, r *http.Request) {
 
 	// Forward only safe, non-Cicada headers to the target. Stripping
 	// Authorization prevents leaking the agent's session token to the target.
-	for _, h := range []string{"Content-Type", "Accept", "Content-Encoding", "Content-Length"} {
+	// Never forward Content-Encoding so upstream interprets the exact scanned bytes.
+	for _, h := range []string{"Content-Type", "Accept", "Content-Length"} {
 		if v := r.Header.Get(h); v != "" {
 			outReq.Header.Set(h, v)
 		}
@@ -3770,8 +3776,11 @@ func verifyAegisAuth(r *http.Request) error {
 	}
 
 	authHeader := r.Header.Get("Authorization")
+	if !strings.HasPrefix(authHeader, "Bearer ") {
+		return fmt.Errorf("invalid master signature")
+	}
 	provided := strings.TrimPrefix(authHeader, "Bearer ")
-	if provided == "" || provided != expectedToken {
+	if provided == "" || subtle.ConstantTimeCompare([]byte(provided), []byte(expectedToken)) != 1 {
 		return fmt.Errorf("invalid master signature")
 	}
 	return nil
@@ -3834,10 +3843,22 @@ func handleWSCityTelemetry(w http.ResponseWriter, r *http.Request) {
 	heartbeatTicker := time.NewTicker(3 * time.Second)
 	defer heartbeatTicker.Stop()
 
+	var wsWriteMu sync.Mutex
+	done := make(chan struct{})
+	defer close(done)
+
 	go func() {
-		for range heartbeatTicker.C {
-			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+		for {
+			select {
+			case <-done:
 				return
+			case <-heartbeatTicker.C:
+				wsWriteMu.Lock()
+				err := conn.WriteMessage(websocket.PingMessage, nil)
+				wsWriteMu.Unlock()
+				if err != nil {
+					return
+				}
 			}
 		}
 	}()
@@ -3863,7 +3884,10 @@ func handleWSCityTelemetry(w http.ResponseWriter, r *http.Request) {
 				},
 			}
 
-			if err := conn.WriteJSON(resp); err != nil {
+			wsWriteMu.Lock()
+			err := conn.WriteJSON(resp)
+			wsWriteMu.Unlock()
+			if err != nil {
 				log.Printf("[WS] Disconnect for city %s: %v", cityID, err)
 				return
 			}
@@ -3953,6 +3977,10 @@ func handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if rejectCompressedRequestBody(w, r) {
+		return
+	}
+
 	traceID := newTraceID("llm")
 	targetURL := r.Header.Get("X-Cicada-Target-URL")
 	llmKey := r.Header.Get("X-Cicada-LLM-Key")
@@ -3998,7 +4026,7 @@ func handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	sessionIDHdr := r.Header.Get("X-Cicada-Session-ID")
+	sessionIDHdr := resolveTaintSessionID(r)
 	taintScopeKey := taint.ScopeKey(agentID, sessionIDHdr)
 	if r.Header.Get("X-Cicada-Memory-Action") == "flush" {
 		if internalKeyOK(r) || operatorKeyOK(r) {
@@ -4008,7 +4036,7 @@ func handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 			log.Printf("[TAINT] Rejected unauthenticated X-Cicada-Memory-Action: flush for agent %s (requires operator auth or CIBA approval)", agentID)
 		}
 	}
-	llmProv := r.Header.Get("X-Cicada-Content-Provenance")
+	llmProv := sanitizeClientProvenance(r)
 	if taint.IsUntrustedProvenance(llmProv) {
 		taint.MarkTainted(r.Context(), agentID, "llm_proxy:provenance:"+llmProv, "LLM context ingested untrusted provenance")
 	}
@@ -4527,7 +4555,7 @@ func handleSimulatedRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// ── Gate 4 & 5: Unified 9-Layer Admission Pipeline ────────────────────────
-	sessionIDHdr := r.Header.Get("X-Cicada-Session-ID")
+	sessionIDHdr := resolveTaintSessionID(r)
 	taintScopeKey := taint.ScopeKey(agentID, sessionIDHdr)
 	if r.Header.Get("X-Cicada-Memory-Action") == "flush" {
 		if internalKeyOK(r) || operatorKeyOK(r) {
@@ -4539,7 +4567,7 @@ func handleSimulatedRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	agentDesc := r.Header.Get("X-Cicada-Agent-Description")
 	agentType := r.Header.Get("X-Cicada-Agent-Type")
-	provenance := r.Header.Get("X-Cicada-Content-Provenance")
+	provenance := sanitizeClientProvenance(r)
 	clientToolID := r.Header.Get("X-Cicada-Tool-ID")
 	simTools, simToolsErr := agentcache.GetTools(r.Context(), agentID)
 	resolvedToolID, prereqMap, scopeMap := agentcache.ResolveToolForRequest(simTools, clientToolID, targetURL, r.Method)

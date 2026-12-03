@@ -17,8 +17,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/asai/cicada/sentry/internal/mobile"
+	"github.com/asai/cicada/sentry/internal/taint"
 )
 
 func internalKeyOK(r *http.Request) bool {
@@ -83,4 +85,45 @@ func requireServiceOrPortal(next http.Handler) http.Handler {
 		r.Header.Set("X-Cicada-Tenant-ID", tenantID)
 		next.ServeHTTP(w, r)
 	})
+}
+
+// sanitizeClientProvenance returns the request's X-Cicada-Content-Provenance
+// header, stripping any trusted provenance assertion ("internal", "system",
+// "trusted", "verified", "operator") unless the caller is authenticated with
+// CICADA_INTERNAL_KEY or CICADA_OPERATOR_KEY. Untrusted agents may declare
+// untrusted provenance (e.g. "rag", "external"), never suppress taint.
+func sanitizeClientProvenance(r *http.Request) string {
+	prov := strings.TrimSpace(r.Header.Get("X-Cicada-Content-Provenance"))
+	if prov == "" {
+		return ""
+	}
+	if taint.IsTrustedProvenance(prov) && !internalKeyOK(r) && !operatorKeyOK(r) {
+		log.Printf("[TAINT] Ignored unauthenticated trusted provenance %q from %s", prov, r.RemoteAddr)
+		return ""
+	}
+	return prov
+}
+
+// resolveTaintSessionID returns the session scope identifier for CaMeL taint
+// tracking. Client-supplied X-Cicada-Session-ID is honored ONLY when asserted
+// by an authenticated internal/operator orchestrator; untrusted agents cannot
+// rotate arbitrary session IDs to escape an active taint state (keyed at agentID).
+func resolveTaintSessionID(r *http.Request) string {
+	if internalKeyOK(r) || operatorKeyOK(r) {
+		return strings.TrimSpace(r.Header.Get("X-Cicada-Session-ID"))
+	}
+	return ""
+}
+
+// rejectCompressedRequestBody blocks non-identity Content-Encoding headers on
+// security-inspected proxy endpoints so an attacker cannot smuggle compressed
+// payloads past raw-byte inspection layers to an upstream that decompresses them.
+func rejectCompressedRequestBody(w http.ResponseWriter, r *http.Request) bool {
+	ce := strings.TrimSpace(r.Header.Get("Content-Encoding"))
+	if ce != "" && !strings.EqualFold(ce, "identity") {
+		log.Printf("[PARSER-DIFF] Rejected Content-Encoding=%q on %s %s from %s", ce, r.Method, r.URL.Path, r.RemoteAddr)
+		writeError(w, `{"error":"unsupported_content_encoding","message":"Compressed or encoded request bodies are rejected by the inspection gateway; send uncompressed bytes"}`, http.StatusUnsupportedMediaType)
+		return true
+	}
+	return false
 }

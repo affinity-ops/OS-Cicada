@@ -197,7 +197,6 @@ func IsTrustedDomain(targetURL string) bool {
 
 	if host == "localhost" ||
 		strings.HasSuffix(host, ".internal") ||
-		strings.Contains(host, ".internal.") ||
 		strings.HasSuffix(host, ".local") ||
 		strings.HasSuffix(host, ".corp") ||
 		strings.HasSuffix(host, ".lan") ||

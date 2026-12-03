@@ -59,16 +59,16 @@ if [[ "${1:-}" == "--check" ]]; then
       FAIL=1
     fi
   }
-  assert_eq "Go (Sentry_Gateway) tests" "$GO_SENTRY_TESTS" "760"
+  assert_eq "Go (Sentry_Gateway) tests" "$GO_SENTRY_TESTS" "770"
   assert_eq "Go (Companion) tests" "$GO_OTHER_TESTS" "50"
   assert_eq "PHP tests" "$PHP_TESTS" "82"
   assert_eq "Python tests" "$PY_TESTS" "174"
   assert_eq "TS/JS tests" "$TS_JS_TESTS" "179"
   assert_eq "Dart tests" "$DART_TESTS" "54"
-  assert_eq "Total test files" "$TOTAL_FILES" "104"
-  assert_eq "Total top-level test definitions" "$TOTAL_TOP_LEVEL" "1299"
+  assert_eq "Total test files" "$TOTAL_FILES" "107"
+  assert_eq "Total top-level test definitions" "$TOTAL_TOP_LEVEL" "1309"
   if [[ "$FAIL" -ne 0 ]]; then
     exit 1
   fi
-  echo "✓ All static test definition counts match expected v1.0.5 figures (1,299 across 104 files)."
+  echo "✓ All static test definition counts match expected figures (1,309 across 107 files)."
 fi

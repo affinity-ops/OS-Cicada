@@ -106,8 +106,15 @@ func HandleHandshake(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// ── Consume the challenge ─────────────────────────────────────────────
-	_, _ = DB.Exec(ctx, `DELETE FROM mobile_pairing_challenges WHERE nonce = $1`, hexNonce)
+	// ── Atomically consume the challenge (prevents concurrent TOCTOU replay) ──
+	delTag, err := DB.Exec(ctx,
+		`DELETE FROM mobile_pairing_challenges WHERE nonce = $1 AND expires_at > NOW()`,
+		hexNonce,
+	)
+	if err != nil || delTag.RowsAffected() == 0 {
+		writeError(w, "challenge already consumed or expired", http.StatusUnauthorized)
+		return
+	}
 
 	// ── Revoke ALL existing devices for this tenant (security) ───────────
 	// When a new device pairs, ALL old devices for the same tenant are
@@ -153,8 +160,8 @@ func HandleHandshake(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	log.Printf("[MOBILE] Device paired: tenant=%s fingerprint=%s...%s",
-		tenantID, req.Ed25519Pub[:8], req.Ed25519Pub[len(req.Ed25519Pub)-8:])
+	log.Printf("[MOBILE] Device paired: tenant=%s fingerprint=%s",
+		tenantID, shortPub(req.Ed25519Pub))
 
 	// ── Bootstrap aegis_devices record ───────────────────────────────────────
 	// Insert a minimal record so the portal shows the device immediately.
@@ -227,8 +234,8 @@ func HandlePushToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	log.Printf("[MOBILE] Push token registered: device=%s...%s platform=%s",
-		req.Ed25519PubFingerprint[:8], req.Ed25519PubFingerprint[len(req.Ed25519PubFingerprint)-4:],
+	log.Printf("[MOBILE] Push token registered: device=%s platform=%s",
+		shortPub(req.Ed25519PubFingerprint),
 		req.Platform)
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "registered"})

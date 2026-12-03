@@ -16,12 +16,12 @@
 //     customer's IdP. Cicada validates the signature against a configured
 //     JWKS endpoint, extracts the `sub`, `email`, and `name` claims, and
 //     persists them in the action ledger. This provides non-repudiable
-//     user attribution.
+//     user attribution. When CICADA_USER_CONTEXT_JWKS_URL is configured,
+//     invalid or unverified tokens are rejected fail-closed (never downgraded
+//     to plain identifier mode).
 //
-//  2. Plain identifier (fallback): If no JWKS is configured, the raw header
-//     value is stored as-is. This is cooperative (the agent asserts the user
-//     identity without cryptographic proof) but still provides audit signal
-//     for non-regulated workloads.
+//  2. Plain identifier (cooperative mode): If no JWKS URL is configured, the
+//     raw header value is stored as-is with Verified=false.
 //
 // Configuration:
 //
@@ -35,6 +35,10 @@ package auth
 
 import (
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -141,14 +145,27 @@ func (uc UserContext) ToJSON() string {
 
 // ── JWKS cache ───────────────────────────────────────────────────────────────
 
-// jwksCache stores fetched JWKS keys with a TTL to avoid hitting the IdP
+type jwksCacheEntry struct {
+	keys      map[string]crypto.PublicKey
+	fetchedAt time.Time
+}
+
+// jwksCache stores fetched JWKS keys per URL with a TTL to avoid hitting the IdP
 // on every request. Keys are refreshed every 5 minutes.
 var (
-	jwksCacheMu   sync.RWMutex
-	jwksCacheKeys map[string]crypto.PublicKey
-	jwksCacheTime time.Time
-	jwksCacheTTL  = 5 * time.Minute
+	jwksCacheMu  sync.RWMutex
+	jwksCache    = make(map[string]jwksCacheEntry)
+	jwksCacheTTL = 5 * time.Minute
 )
+
+// allowedAsymmetricJWTAlgs restricts JWKS-verified JWTs strictly to asymmetric
+// algorithms (preventing alg:none and HMAC/HS* symmetric key confusion).
+var allowedAsymmetricJWTAlgs = []string{
+	"RS256", "RS384", "RS512",
+	"PS256", "PS384", "PS512",
+	"ES256", "ES384", "ES512",
+	"EdDSA",
+}
 
 // JWKSKey represents a single key in a JWKS response.
 type JWKSKey struct {
@@ -158,8 +175,8 @@ type JWKSKey struct {
 	Alg string `json:"alg"`
 	N   string `json:"n"`   // RSA modulus
 	E   string `json:"e"`   // RSA exponent
-	Crv string `json:"crv"` // EC curve
-	X   string `json:"x"`   // EC x coordinate
+	Crv string `json:"crv"` // EC / OKP curve
+	X   string `json:"x"`   // EC / OKP x coordinate
 	Y   string `json:"y"`   // EC y coordinate
 }
 
@@ -172,14 +189,14 @@ type JWKSResponse struct {
 
 // ParseUserContext extracts and validates the X-Cicada-User-Context header.
 //
-// If CICADA_USER_CONTEXT_JWKS_URL is configured, the header value is treated
-// as a JWT and validated against the JWKS endpoint. If the JWT is valid, a
-// verified UserContext is returned with structured claims.
+// If CICADA_USER_CONTEXT_JWKS_URL is configured, the header value MUST be a
+// cryptographically valid JWT signed by a key in that JWKS; validation failures
+// fail closed and return nil (never falling back to plain identifier mode).
 //
 // If no JWKS URL is configured, the header value is accepted as a plain
 // identifier (cooperative mode) and returned as an unverified UserContext.
 //
-// Returns nil if the header is empty or missing.
+// Returns nil if the header is empty, missing, or fails JWKS verification.
 func ParseUserContext(headerValue string) *UserContext {
 	headerValue = strings.TrimSpace(headerValue)
 	if headerValue == "" {
@@ -188,19 +205,17 @@ func ParseUserContext(headerValue string) *UserContext {
 
 	jwksURL := os.Getenv("CICADA_USER_CONTEXT_JWKS_URL")
 
-	// If JWKS is configured, attempt JWT validation first.
+	// If JWKS is configured, fail closed on any JWT validation error.
 	if jwksURL != "" {
 		uc, err := validateUserContextJWT(headerValue, jwksURL)
 		if err != nil {
-			log.Printf("[USER-CONTEXT] JWT validation failed (falling back to plain): %v", err)
-			// Fall through to plain identifier mode.
-		} else {
-			return uc
+			log.Printf("[USER-CONTEXT] JWT validation failed (rejecting — JWKS configured): %v", err)
+			return nil
 		}
+		return uc
 	}
 
-	// Plain identifier mode: accept the raw value without cryptographic proof.
-	// The value could be an email, user ID, or any string the agent SDK provides.
+	// Plain identifier mode (only when no JWKS endpoint is configured).
 	return &UserContext{
 		Subject:  headerValue,
 		Verified: false,
@@ -227,37 +242,83 @@ type userContextClaims struct {
 	jwt.RegisteredClaims
 }
 
-// validateUserContextJWT parses and validates a JWT user-context token against
-// the configured JWKS endpoint. Returns a verified UserContext on success.
-func validateUserContextJWT(tokenString, jwksURL string) (*UserContext, error) {
-	// Fetch (or use cached) JWKS keys.
+// VerifyJWTWithJWKS parses and cryptographically verifies a JWT against the
+// asymmetric signing keys served at jwksURL. It enforces strict asymmetric
+// algorithm allowlisting and matches token.Method to the resolved key type.
+func VerifyJWTWithJWKS(tokenString, jwksURL string, claims jwt.Claims, opts ...jwt.ParserOption) (*jwt.Token, error) {
 	keys, err := fetchJWKS(jwksURL)
 	if err != nil {
 		return nil, fmt.Errorf("JWKS fetch failed: %w", err)
 	}
 
-	// Parse the token — the key function selects the correct key by kid.
-	token, err := jwt.ParseWithClaims(tokenString, &userContextClaims{}, func(token *jwt.Token) (interface{}, error) {
+	parseOpts := append([]jwt.ParserOption{jwt.WithValidMethods(allowedAsymmetricJWTAlgs)}, opts...)
+	token, err := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (interface{}, error) {
+		var key crypto.PublicKey
 		kid, ok := token.Header["kid"].(string)
 		if !ok || kid == "" {
-			// No kid — try the first available key.
-			for _, k := range keys {
-				return k, nil
+			if len(keys) == 1 {
+				for _, k := range keys {
+					key = k
+				}
+			} else {
+				return nil, fmt.Errorf("missing kid header with %d keys in JWKS", len(keys))
 			}
-			return nil, fmt.Errorf("no keys available in JWKS")
+		} else {
+			foundKey, found := keys[kid]
+			if !found {
+				return nil, fmt.Errorf("kid %q not found in JWKS", kid)
+			}
+			key = foundKey
 		}
-		key, found := keys[kid]
-		if !found {
-			return nil, fmt.Errorf("kid %q not found in JWKS", kid)
+
+		if err := validateMethodMatchesKey(token.Method, key); err != nil {
+			return nil, err
 		}
 		return key, nil
-	})
+	}, parseOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("JWT parse/verify failed: %w", err)
 	}
+	if !token.Valid {
+		return nil, fmt.Errorf("invalid token")
+	}
+	return token, nil
+}
 
-	claims, ok := token.Claims.(*userContextClaims)
-	if !ok || !token.Valid {
+func validateMethodMatchesKey(method jwt.SigningMethod, key crypto.PublicKey) error {
+	switch key.(type) {
+	case *rsa.PublicKey:
+		if _, ok := method.(*jwt.SigningMethodRSA); ok {
+			return nil
+		}
+		if _, ok := method.(*jwt.SigningMethodRSAPSS); ok {
+			return nil
+		}
+		return fmt.Errorf("signing algorithm %q incompatible with RSA key", method.Alg())
+	case *ecdsa.PublicKey:
+		if _, ok := method.(*jwt.SigningMethodECDSA); ok {
+			return nil
+		}
+		return fmt.Errorf("signing algorithm %q incompatible with EC key", method.Alg())
+	case ed25519.PublicKey:
+		if _, ok := method.(*jwt.SigningMethodEd25519); ok {
+			return nil
+		}
+		return fmt.Errorf("signing algorithm %q incompatible with Ed25519 key", method.Alg())
+	default:
+		return fmt.Errorf("unsupported verification key type %T", key)
+	}
+}
+
+// validateUserContextJWT parses and validates a JWT user-context token against
+// the configured JWKS endpoint. Returns a verified UserContext on success.
+func validateUserContextJWT(tokenString, jwksURL string) (*UserContext, error) {
+	claims := &userContextClaims{}
+	token, err := VerifyJWTWithJWKS(tokenString, jwksURL, claims)
+	if err != nil {
+		return nil, err
+	}
+	if !token.Valid {
 		return nil, fmt.Errorf("invalid token claims")
 	}
 
@@ -305,8 +366,6 @@ func validateUserContextJWT(tokenString, jwksURL string) (*UserContext, error) {
 	iss, _ := claims.GetIssuer()
 
 	// Extract the RFC 8693 actor chain from the recursive `act` claim.
-	// The act claim is nested: {"act": {"sub": "A", "act": {"sub": "B"}}}.
-	// We flatten this into an ordered slice for storage and display.
 	actorChain := flattenActClaim(claims.Act)
 
 	return &UserContext{
@@ -323,11 +382,11 @@ func validateUserContextJWT(tokenString, jwksURL string) (*UserContext, error) {
 }
 
 // fetchJWKS retrieves the JWKS key set from the configured URL, using a local
-// cache with a 5-minute TTL. This prevents hammering the IdP on every request.
+// per-URL cache with a 5-minute TTL.
 func fetchJWKS(jwksURL string) (map[string]crypto.PublicKey, error) {
 	jwksCacheMu.RLock()
-	if jwksCacheKeys != nil && time.Since(jwksCacheTime) < jwksCacheTTL {
-		keys := jwksCacheKeys
+	if entry, ok := jwksCache[jwksURL]; ok && len(entry.keys) > 0 && time.Since(entry.fetchedAt) < jwksCacheTTL {
+		keys := entry.keys
 		jwksCacheMu.RUnlock()
 		return keys, nil
 	}
@@ -338,21 +397,25 @@ func fetchJWKS(jwksURL string) (map[string]crypto.PublicKey, error) {
 	defer jwksCacheMu.Unlock()
 
 	// Double-check after acquiring write lock (another goroutine may have refreshed).
-	if jwksCacheKeys != nil && time.Since(jwksCacheTime) < jwksCacheTTL {
-		return jwksCacheKeys, nil
+	if entry, ok := jwksCache[jwksURL]; ok && len(entry.keys) > 0 && time.Since(entry.fetchedAt) < jwksCacheTTL {
+		return entry.keys, nil
 	}
 
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Get(jwksURL)
 	if err != nil {
-		// On network error, return stale cache if available.
-		if jwksCacheKeys != nil {
+		// On network error, return stale cache for this URL if available.
+		if entry, ok := jwksCache[jwksURL]; ok && len(entry.keys) > 0 {
 			log.Printf("[USER-CONTEXT] JWKS fetch failed, using stale cache: %v", err)
-			return jwksCacheKeys, nil
+			return entry.keys, nil
 		}
 		return nil, fmt.Errorf("JWKS endpoint unreachable: %w", err)
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("JWKS endpoint returned HTTP %d", resp.StatusCode)
+	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024)) // 512KB limit
 	if err != nil {
@@ -385,20 +448,25 @@ func fetchJWKS(jwksURL string) (map[string]crypto.PublicKey, error) {
 		return nil, fmt.Errorf("no usable signing keys in JWKS response")
 	}
 
-	jwksCacheKeys = keys
-	jwksCacheTime = time.Now()
+	jwksCache[jwksURL] = jwksCacheEntry{
+		keys:      keys,
+		fetchedAt: time.Now(),
+	}
 	log.Printf("[USER-CONTEXT] JWKS cache refreshed: %d keys from %s", len(keys), jwksURL)
 
 	return keys, nil
 }
 
 // jwksKeyToPublicKey converts a JWK key to a Go crypto.PublicKey.
-// Supports RSA (kty=RSA) keys — the most common in enterprise IdPs
-// (Okta, Azure AD, Auth0, Google).
+// Supports RSA (kty=RSA), ECDSA (kty=EC, P-256/P-384/P-521), and Ed25519 (kty=OKP).
 func jwksKeyToPublicKey(k JWKSKey) (crypto.PublicKey, error) {
 	switch k.Kty {
 	case "RSA":
 		return rsaJWKToPublicKey(k)
+	case "EC":
+		return ecJWKToPublicKey(k)
+	case "OKP":
+		return okpJWKToPublicKey(k)
 	default:
 		return nil, fmt.Errorf("unsupported key type: %s", k.Kty)
 	}
@@ -407,28 +475,76 @@ func jwksKeyToPublicKey(k JWKSKey) (crypto.PublicKey, error) {
 // rsaJWKToPublicKey constructs an *rsa.PublicKey from JWK n and e values.
 func rsaJWKToPublicKey(k JWKSKey) (crypto.PublicKey, error) {
 	nBytes, err := base64.RawURLEncoding.DecodeString(k.N)
-	if err != nil {
+	if err != nil || len(nBytes) == 0 {
 		return nil, fmt.Errorf("decode RSA modulus: %w", err)
 	}
 	eBytes, err := base64.RawURLEncoding.DecodeString(k.E)
-	if err != nil {
+	if err != nil || len(eBytes) == 0 {
 		return nil, fmt.Errorf("decode RSA exponent: %w", err)
 	}
 
 	n := new(big.Int).SetBytes(nBytes)
 	e := new(big.Int).SetBytes(eBytes)
 
-	if !e.IsInt64() {
-		return nil, fmt.Errorf("RSA exponent too large")
+	if n.BitLen() < 2048 {
+		return nil, fmt.Errorf("RSA modulus too small: %d bits (minimum 2048)", n.BitLen())
+	}
+	if !e.IsInt64() || e.Int64() < 3 || e.Int64()%2 == 0 || e.Int64() > (1<<31-1) {
+		return nil, fmt.Errorf("invalid RSA exponent")
 	}
 
-	return &struct {
-		N *big.Int
-		E int
-	}{
+	return &rsa.PublicKey{
 		N: n,
 		E: int(e.Int64()),
 	}, nil
+}
+
+// ecJWKToPublicKey constructs an *ecdsa.PublicKey from JWK crv, x, and y values.
+func ecJWKToPublicKey(k JWKSKey) (crypto.PublicKey, error) {
+	var curve elliptic.Curve
+	switch k.Crv {
+	case "P-256":
+		curve = elliptic.P256()
+	case "P-384":
+		curve = elliptic.P384()
+	case "P-521":
+		curve = elliptic.P521()
+	default:
+		return nil, fmt.Errorf("unsupported EC curve: %s", k.Crv)
+	}
+
+	xBytes, err := base64.RawURLEncoding.DecodeString(k.X)
+	if err != nil || len(xBytes) == 0 {
+		return nil, fmt.Errorf("decode EC x coordinate: %w", err)
+	}
+	yBytes, err := base64.RawURLEncoding.DecodeString(k.Y)
+	if err != nil || len(yBytes) == 0 {
+		return nil, fmt.Errorf("decode EC y coordinate: %w", err)
+	}
+
+	x := new(big.Int).SetBytes(xBytes)
+	y := new(big.Int).SetBytes(yBytes)
+	if !curve.IsOnCurve(x, y) {
+		return nil, fmt.Errorf("EC public key point is not on curve %s", k.Crv)
+	}
+
+	return &ecdsa.PublicKey{
+		Curve: curve,
+		X:     x,
+		Y:     y,
+	}, nil
+}
+
+// okpJWKToPublicKey constructs an ed25519.PublicKey from JWK crv=Ed25519 and x.
+func okpJWKToPublicKey(k JWKSKey) (crypto.PublicKey, error) {
+	if k.Crv != "Ed25519" {
+		return nil, fmt.Errorf("unsupported OKP curve: %s", k.Crv)
+	}
+	xBytes, err := base64.RawURLEncoding.DecodeString(k.X)
+	if err != nil || len(xBytes) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("invalid Ed25519 public key length")
+	}
+	return ed25519.PublicKey(xBytes), nil
 }
 
 // ── RFC 8693 Token Exchange helpers ──────────────────────────────────────────

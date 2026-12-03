@@ -50,12 +50,18 @@ func TestValidateOutboundURL_RejectsPrivateIP(t *testing.T) {
 }
 
 func TestValidateOutboundURL_RejectsDomainNotInAllowlist(t *testing.T) {
-	err := ValidateOutboundURL("https://evil.com/revert", []string{"enterprise.internal"})
-	if err == nil {
-		t.Fatal("expected error for domain not in allowlist, got nil")
-	}
-	if !strings.Contains(err.Error(), "not in domain allowlist") {
-		t.Fatalf("expected allowlist error, got: %v", err)
+	for _, u := range []string{
+		"https://evil.com/revert",
+		"https://evil-enterprise.internal/revert",
+		"https://notenterprise.internal/revert",
+	} {
+		err := ValidateOutboundURL(u, []string{"enterprise.internal"})
+		if err == nil {
+			t.Fatalf("expected error for domain %q not in allowlist, got nil", u)
+		}
+		if !strings.Contains(err.Error(), "not in domain allowlist") {
+			t.Fatalf("expected allowlist error for %q, got: %v", u, err)
+		}
 	}
 }
 

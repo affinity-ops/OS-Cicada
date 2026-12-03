@@ -67,7 +67,6 @@ func TestShouldTaintOnRead_TrustedVsUntrustedDomains(t *testing.T) {
 	// 1. Trusted internal domains do NOT taint on GET
 	for _, u := range []string{
 		"https://db.internal/v1/users",
-		"https://billing.internal.company.com/v1/ledgers",
 		"https://orders.svc.cluster.local/api",
 		"https://crm.corp/contacts",
 		"https://api.stripe.com/v1/customers",
@@ -78,11 +77,13 @@ func TestShouldTaintOnRead_TrustedVsUntrustedDomains(t *testing.T) {
 		}
 	}
 
-	// 2. Untrusted external domains DO taint on GET
+	// 2. Untrusted external domains (including *.internal.<external>) DO taint on GET
 	for _, u := range []string{
 		"https://news.ycombinator.com/item?id=1",
 		"https://pastebin.com/raw/abc123",
 		"https://untrusted-vendor.example.org/feed.json",
+		"https://evil.internal.attacker.com/exfil",
+		"https://billing.internal.company.com/v1/ledgers",
 	} {
 		if !ShouldTaintOnRead(u, "") {
 			t.Errorf("expected untrusted external domain %q to taint on GET", u)

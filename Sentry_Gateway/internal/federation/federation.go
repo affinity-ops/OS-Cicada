@@ -23,6 +23,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -165,12 +166,19 @@ func ExchangeOIDCCode(ctx context.Context, provider Provider, code, codeVerifier
 	}
 
 	// Token exchange
-	body := fmt.Sprintf(
-		"grant_type=authorization_code&code=%s&redirect_uri=%s&client_id=%s&client_secret=%s&code_verifier=%s",
-		code, redirectURI, provider.OIDCClientID, provider.OIDCClientSecret, codeVerifier,
-	)
+	form := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {redirectURI},
+		"client_id":     {provider.OIDCClientID},
+		"client_secret": {provider.OIDCClientSecret},
+		"code_verifier": {codeVerifier},
+	}
 
-	req, _ := http.NewRequestWithContext(ctx, "POST", disc.TokenEndpoint, strings.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, "POST", disc.TokenEndpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, fmt.Errorf("construct token request: %w", err)
+	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	client := &http.Client{Timeout: 10 * time.Second}
@@ -193,28 +201,48 @@ func ExchangeOIDCCode(ctx context.Context, provider Provider, code, codeVerifier
 		return nil, fmt.Errorf("decode token response: %w", err)
 	}
 
-	// Parse ID token claims (signature verification deferred to JWKS — for now trust the TLS channel)
-	parts := strings.Split(tokenResp.IDToken, ".")
-	if len(parts) != 3 {
-		return nil, fmt.Errorf("invalid ID token format")
+	if tokenResp.IDToken == "" {
+		return nil, fmt.Errorf("token response missing id_token")
 	}
-	claimsJSON, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return nil, fmt.Errorf("decode ID token claims: %w", err)
+	if disc.JWKSURI == "" {
+		return nil, fmt.Errorf("OIDC discovery document missing jwks_uri — refusing unverified ID token")
 	}
 
-	var claims struct {
-		Sub    string   `json:"sub"`
+	// Cryptographically verify ID token signature against the IdP's JWKS,
+	// enforcing asymmetric algorithm pinning, expiration, issuer, and audience.
+	type oidcIDTokenClaims struct {
 		Email  string   `json:"email"`
 		Name   string   `json:"name"`
 		Groups []string `json:"groups"`
+		jwt.RegisteredClaims
 	}
-	if err := json.Unmarshal(claimsJSON, &claims); err != nil {
-		return nil, fmt.Errorf("unmarshal ID token claims: %w", err)
+	var claims oidcIDTokenClaims
+	expectedIssuer := strings.TrimRight(disc.Issuer, "/")
+	if expectedIssuer == "" {
+		expectedIssuer = strings.TrimRight(provider.OIDCIssuerURL, "/")
+	}
+	verifyOpts := []jwt.ParserOption{
+		jwt.WithExpirationRequired(),
+		jwt.WithLeeway(30 * time.Second),
+	}
+	if provider.OIDCClientID != "" {
+		verifyOpts = append(verifyOpts, jwt.WithAudience(provider.OIDCClientID))
+	}
+
+	if _, err := auth.VerifyJWTWithJWKS(tokenResp.IDToken, disc.JWKSURI, &claims, verifyOpts...); err != nil {
+		return nil, fmt.Errorf("ID token signature/claims verification failed: %w", err)
+	}
+
+	actualIssuer := strings.TrimRight(claims.Issuer, "/")
+	if expectedIssuer == "" || actualIssuer != expectedIssuer {
+		return nil, fmt.Errorf("ID token issuer %q does not match expected %q", claims.Issuer, expectedIssuer)
+	}
+	if claims.Subject == "" {
+		return nil, fmt.Errorf("ID token missing required sub claim")
 	}
 
 	return &FederatedUser{
-		Subject:     claims.Sub,
+		Subject:     claims.Subject,
 		Email:       claims.Email,
 		DisplayName: claims.Name,
 		Groups:      claims.Groups,

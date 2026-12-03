@@ -23,16 +23,92 @@ import (
 	"github.com/asai/cicada/sentry/pkg/pqc"
 )
 
+// verifyHeartbeatPoP verifies an Ed25519 proof-of-possession signature over
+// "heartbeat:<ed25519_pub>:<timestamp>" within a +/-5 minute clock-skew window.
+func verifyHeartbeatPoP(req HeartbeatRequest, now time.Time) bool {
+	if req.Ed25519Pub == "" || req.Timestamp == "" || req.SignatureEd25519 == "" {
+		return false
+	}
+	ts, err := time.Parse(time.RFC3339, req.Timestamp)
+	if err != nil {
+		return false
+	}
+	skew := now.Sub(ts)
+	if skew < -5*time.Minute || skew > 5*time.Minute {
+		return false
+	}
+	pubBytes, err := base64.StdEncoding.DecodeString(req.Ed25519Pub)
+	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
+		return false
+	}
+	sigBytes, err := base64.StdEncoding.DecodeString(req.SignatureEd25519)
+	if err != nil || len(sigBytes) != ed25519.SignatureSize {
+		return false
+	}
+	payload := "heartbeat:" + req.Ed25519Pub + ":" + req.Timestamp
+	return ed25519.Verify(ed25519.PublicKey(pubBytes), []byte(payload), sigBytes)
+}
+
+// verifyHybridDecisionSignature checks Ed25519 + ML-DSA-65 hybrid policy.
+// Exported for direct unit testing of downgrade and strict logical-AND invariants.
+//
+// Invariants:
+//   - If deviceMlDsaPub is registered (non-empty) OR enforcePQC is true, a valid
+//     ML-DSA-65 signature is strictly REQUIRED alongside Ed25519 (logical AND).
+//     Stripping signatureMlDsa65 on a PQC-enrolled device is ALWAYS rejected.
+//   - If signatureMlDsa65 is provided when deviceMlDsaPub is empty, reject.
+func verifyHybridDecisionSignature(
+	signingPayload string,
+	deviceMlDsaPub string,
+	signatureMlDsa65 string,
+	enforcePQC bool,
+) error {
+	if deviceMlDsaPub != "" || enforcePQC {
+		if deviceMlDsaPub == "" {
+			return fmt.Errorf("ML-DSA-65 public key not registered — re-pair required")
+		}
+		if signatureMlDsa65 == "" {
+			return fmt.Errorf("ML-DSA-65 signature required — hybrid PQC downgrade rejected")
+		}
+		if err := pqc.VerifyMLDSA65(deviceMlDsaPub, []byte(signingPayload), signatureMlDsa65); err != nil {
+			return fmt.Errorf("ML-DSA-65 signature verification failed: %w", err)
+		}
+		return nil
+	}
+	if signatureMlDsa65 != "" {
+		return fmt.Errorf("ML-DSA-65 signature provided but no public key registered — re-pair required")
+	}
+	return nil
+}
+
+// authorizeHoldDevice verifies that the signing device is permitted to act on
+// the hold:
+//   - Tenant isolation: if both holdTenantID and deviceTenantID are non-empty,
+//     they MUST match in constant time.
+//   - Single-approver binding (requiredVotes <= 1): the signing device MUST
+//     match holdTargetDevice in constant time.
+func authorizeHoldDevice(devicePub, deviceTenantID, holdTargetDevice, holdTenantID string, requiredVotes int) error {
+	if holdTenantID != "" && deviceTenantID != "" {
+		if subtle.ConstantTimeCompare([]byte(holdTenantID), []byte(deviceTenantID)) != 1 {
+			return fmt.Errorf("cross-tenant decision denied")
+		}
+	}
+	if requiredVotes <= 1 {
+		if holdTargetDevice == "" || subtle.ConstantTimeCompare([]byte(holdTargetDevice), []byte(devicePub)) != 1 {
+			return fmt.Errorf("device is not the designated approver for this hold")
+		}
+	}
+	return nil
+}
+
 // HandleHeartbeat processes POST /v1/mobile/heartbeat.
 //
-// Called every 5 minutes by the app's HeartbeatService.
-// Returns:
-//   - Device status (active/suspended/revoked)
-//   - Number of pending holds awaiting this device
-//   - Whether key rotation is due (>90 days since pairing)
-//   - Authoritative server time
-//
-// Phase 6 spec: "If device offline >72h, auto-suspend the certificate."
+// Security invariants:
+//   - Suspended devices are NEVER reactivated without a valid Ed25519
+//     proof-of-possession signature.
+//   - Sensitive pending alert details (hold_ref, hold_payload_hash, target_url)
+//     are returned ONLY when the caller proves possession of the device key
+//     via Ed25519 signature (or explicitly in CICADA_DEV_MODE=true).
 func HandleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	var req HeartbeatRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -47,6 +123,7 @@ func HandleHeartbeat(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	now := time.Now().UTC()
+	popVerified := verifyHeartbeatPoP(req, now)
 
 	// ── Fetch the device record ───────────────────────────────────────────
 	var status string
@@ -63,14 +140,11 @@ func HandleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// ── Auto-suspend if offline >72 hours (Phase 6) ───────────────────────
-	// Security policy: devices that go dark for >72 hours are automatically
-	// suspended to prevent stale, unmonitored devices from retaining
-	// authorization to approve high-risk actions.
 	if status == "active" && lastHeartbeat != nil {
 		offlineDuration := now.Sub(*lastHeartbeat)
 		if offlineDuration > 72*time.Hour {
-			log.Printf("[MOBILE] Auto-suspending device %s...%s: offline for %s",
-				req.Ed25519Pub[:8], req.Ed25519Pub[len(req.Ed25519Pub)-4:], offlineDuration)
+			log.Printf("[MOBILE] Auto-suspending device %s: offline for %s",
+				shortPub(req.Ed25519Pub), offlineDuration)
 			_, _ = DB.Exec(ctx,
 				`UPDATE mobile_devices SET status = 'suspended', updated_at = $1
 				 WHERE ed25519_pub = $2`,
@@ -80,20 +154,12 @@ func HandleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// ── Suspension recovery ───────────────────────────────────────────────
-	// If a suspended device sends a heartbeat, the operator still has
-	// physical possession of the device and has passed the biometric gate
-	// on the app side. This is sufficient proof to re-activate.
-	//
-	// Without this path, suspended devices stay suspended forever because
-	// the heartbeat timestamp update below only fires for 'active' devices,
-	// creating a permanent lockout with no recovery mechanism.
-	//
-	// NOTE: This does NOT apply to 'revoked' devices. Revocation is
-	// permanent and requires a full re-pair via QR scan.
-	if status == "suspended" {
-		log.Printf("[MOBILE] Re-activating suspended device %s...%s: heartbeat received, operator has physical possession",
-			req.Ed25519Pub[:8], req.Ed25519Pub[len(req.Ed25519Pub)-4:])
+	// ── Suspension recovery (requires cryptographic PoP) ──────────────────
+	// Never reactivate a suspended device from an unauthenticated request;
+	// require a valid Ed25519 proof-of-possession signature.
+	if status == "suspended" && popVerified {
+		log.Printf("[MOBILE] Re-activating suspended device %s: PoP-verified heartbeat received",
+			shortPub(req.Ed25519Pub))
 		_, _ = DB.Exec(ctx,
 			`UPDATE mobile_devices SET status = 'active',
 			 last_heartbeat_at = $1, updated_at = $1
@@ -104,10 +170,7 @@ func HandleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// ── Update heartbeat timestamp ────────────────────────────────────────
-	// Only update for active devices. Revoked devices are ignored — their
-	// heartbeats are acknowledged (so the app knows to re-pair) but their
-	// timestamp is not refreshed.
-	if status == "active" {
+	if status == "active" && (popVerified || os.Getenv("CICADA_DEV_MODE") == "true") {
 		_, _ = DB.Exec(ctx,
 			`UPDATE mobile_devices SET last_heartbeat_at = $1, updated_at = $1
 			 WHERE ed25519_pub = $2`,
@@ -115,7 +178,7 @@ func HandleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		)
 	}
 
-	// ── Count pending holds for this device's tenant ──────────────────────
+	// ── Count pending holds for this device ───────────────────────────────
 	var pendingCount int
 	_ = DB.QueryRow(ctx,
 		`SELECT COUNT(*) FROM hold_payloads hp
@@ -123,11 +186,11 @@ func HandleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		req.Ed25519Pub, now,
 	).Scan(&pendingCount)
 
-	// ── Fetch pending hold details so the app can display alerts ──────────
-	// When holds exist, the app needs the actual CIBA data (agent name,
-	// action summary, risk score, etc.) to render the alert cards.
+	// ── Fetch pending hold details ONLY for PoP-verified active devices ───
+	// Prevents unauthenticated callers from enumerating hold_ref and
+	// hold_payload_hash by submitting a known public key.
 	var pendingAlerts []map[string]any
-	if pendingCount > 0 {
+	if pendingCount > 0 && status == "active" && (popVerified || os.Getenv("CICADA_DEV_MODE") == "true") {
 		rows, err := DB.Query(ctx,
 			`SELECT hp.hold_ref, car.agent_name, car.action_summary,
 			        car.target_url, car.risk_score, car.risk_reason,
@@ -137,6 +200,7 @@ func HandleHeartbeat(w http.ResponseWriter, r *http.Request) {
 			 JOIN ciba_authorization_requests car ON car.trace_id = hp.hold_ref
 			 WHERE hp.target_device = $1
 			   AND hp.expires_at > $2
+			   AND car.expires_at > $2
 			   AND car.status = 'pending'
 			 ORDER BY car.created_at DESC
 			 LIMIT 10`,
@@ -194,12 +258,6 @@ func HandleHeartbeat(w http.ResponseWriter, r *http.Request) {
 }
 
 // HandleHoldPayload processes GET /v1/hitl/hold/{holdRef}/payload.
-//
-// Phase 2 spec: After biometric wake, the device fetches the full encrypted
-// hold payload from this endpoint. The payload was encrypted with the device's
-// X25519 public key using ephemeral ECDH + AES-256-GCM.
-//
-// The X-Device-Fingerprint header identifies which device is requesting.
 func HandleHoldPayload(w http.ResponseWriter, r *http.Request) {
 	holdRef := chi.URLParam(r, "holdRef")
 	deviceFingerprint := r.Header.Get("X-Device-Fingerprint")
@@ -238,8 +296,8 @@ func HandleHoldPayload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	log.Printf("[MOBILE] Hold payload served: hold=%s device=%s...%s",
-		holdRef, deviceFingerprint[:8], deviceFingerprint[len(deviceFingerprint)-4:])
+	log.Printf("[MOBILE] Hold payload served: hold=%s device=%s",
+		holdRef, shortPub(deviceFingerprint))
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"encrypted": true,
@@ -254,16 +312,17 @@ func HandleHoldPayload(w http.ResponseWriter, r *http.Request) {
 
 // HandleBatchDecisions processes POST /v1/mobile/decisions/batch.
 //
-// Phase 3 spec: When the device reconnects after being offline, it batch-syncs
-// all queued signed decisions. Each decision is individually verified.
-//
 // Security invariants enforced:
-//   1. Ed25519 signature verified BEFORE nonce is consumed.
-//   2. Nonce must exist, not be expired, and not be previously consumed.
-//   3. hold_payload_hash is verified against the stored hold payload.
-//   4. Per-operator rate limit: max 10 decisions per batch, max 10 per minute.
-//   5. Quorum-aware: if M-of-N is required, records a vote instead of
-//      directly approving the action.
+//  1. Per-operator rate limit checked for EVERY distinct device in the batch.
+//  2. Device must be active; tenant_id and ml_dsa65_pub are loaded unconditionally.
+//  3. Ed25519 AND (when PQC-enrolled or CICADA_ENFORCE_PQC=true) ML-DSA-65
+//     signatures are verified strictly BEFORE touching the nonce.
+//  4. Hold must be pending, unexpired, and bound to the signing device's tenant
+//     (and target_device for single-approver holds); hold_payload_hash verified
+//     in constant time.
+//  5. Nonce consumption is atomic (single INSERT ... ON CONFLICT DO UPDATE
+//     WHERE consumed_at IS NULL), preventing concurrent TOCTOU replay.
+//  6. Quorum lookup fails closed on DB error (never downgrades to required_votes=1).
 func HandleBatchDecisions(w http.ResponseWriter, r *http.Request) {
 	var decisions []BatchDecision
 	if err := json.NewDecoder(r.Body).Decode(&decisions); err != nil {
@@ -289,36 +348,40 @@ func HandleBatchDecisions(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 
 	// ── Per-operator sliding window rate limit (10 decisions/minute) ──────
-	// This prevents an operator (or compromised device) from rubber-stamping
-	// hundreds of approvals by submitting many sequential batch requests.
-	// Uses the decision_nonces table to count recently consumed nonces.
-	if len(decisions) > 0 {
-		operatorPub := decisions[0].Ed25519Pub
+	// Count per distinct operator public key in the batch so an attacker cannot
+	// bypass the check by placing a throwaway device in decisions[0].
+	batchCounts := make(map[string]int)
+	for _, d := range decisions {
+		if d.Ed25519Pub != "" {
+			batchCounts[d.Ed25519Pub]++
+		}
+	}
+	for operatorPub, batchForOp := range batchCounts {
 		var recentCount int
-		_ = DB.QueryRow(ctx,
+		if err := DB.QueryRow(ctx,
 			`SELECT COUNT(*) FROM decision_nonces
 			 WHERE consumed_by = $1 AND consumed_at > $2`,
 			operatorPub, now.Add(-1*time.Minute),
-		).Scan(&recentCount)
+		).Scan(&recentCount); err != nil {
+			writeError(w, "rate limit check failed", http.StatusServiceUnavailable)
+			return
+		}
 
-		if recentCount+len(decisions) > 10 {
-			log.Printf("[MOBILE] Rate limit exceeded: device=%s...%s recent=%d+batch=%d > 10/min",
-				operatorPub[:8], operatorPub[len(operatorPub)-4:], recentCount, len(decisions))
+		if recentCount+batchForOp > 10 {
+			log.Printf("[MOBILE] Rate limit exceeded: device=%s recent=%d+batch=%d > 10/min",
+				shortPub(operatorPub), recentCount, batchForOp)
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{
 				"error":          "per-operator rate limit exceeded: max 10 decisions per minute",
 				"recent_count":   recentCount,
-				"batch_size":     len(decisions),
+				"batch_size":     batchForOp,
 				"retry_after_ms": 60000,
 			})
 			return
 		}
 	}
 
-	// ── Attestation enforcement ───────────────────────────────────────────
-	// In production mode (CICADA_ENFORCE_ATTESTATION=true), decisions without
-	// a valid attestation token are DENIED and logged as security events.
-	// Rejected tokens: empty string, "PENDING_IMPLEMENTATION", "ATTESTATION_UNAVAILABLE"
 	enforceAttestation := os.Getenv("CICADA_ENFORCE_ATTESTATION") == "true"
+	enforcePQC := os.Getenv("CICADA_ENFORCE_PQC") == "true"
 
 	results := make([]map[string]any, 0, len(decisions))
 
@@ -328,12 +391,34 @@ func HandleBatchDecisions(w http.ResponseWriter, r *http.Request) {
 			"accepted": false,
 		}
 
-		// ── Step 1: Verify the device exists and is active ────────────────
-		var deviceStatus string
+		if d.HoldRef == "" || d.DecisionNonce == "" || d.Ed25519Pub == "" {
+			result["error"] = "hold_ref, decision_nonce, and ed25519_pub are required"
+			results = append(results, result)
+			continue
+		}
+		if d.Decision != "APPROVE" && d.Decision != "REJECT" && d.Decision != "MODIFY" {
+			result["error"] = "invalid decision value"
+			results = append(results, result)
+			continue
+		}
+		if d.GatewayTimestamp != "" {
+			if gwTS, err := time.Parse(time.RFC3339, d.GatewayTimestamp); err == nil {
+				age := now.Sub(gwTS)
+				if age > 24*time.Hour || age < -5*time.Minute {
+					result["error"] = "gateway_timestamp outside acceptable freshness window"
+					results = append(results, result)
+					continue
+				}
+			}
+		}
+
+		// ── Step 1: Verify device is active and load tenant_id + ml_dsa65_pub ──
+		var deviceStatus, deviceTenantID, mlDsaPub string
 		err := DB.QueryRow(ctx,
-			`SELECT status FROM mobile_devices WHERE ed25519_pub = $1`,
+			`SELECT status, COALESCE(tenant_id, ''), COALESCE(ml_dsa65_pub, '')
+			 FROM mobile_devices WHERE ed25519_pub = $1`,
 			d.Ed25519Pub,
-		).Scan(&deviceStatus)
+		).Scan(&deviceStatus, &deviceTenantID, &mlDsaPub)
 		if err != nil || deviceStatus != "active" {
 			result["error"] = "device not active"
 			results = append(results, result)
@@ -341,40 +426,27 @@ func HandleBatchDecisions(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// ── Step 1b: Enforce attestation token policy ─────────────────────
-		// When CICADA_ENFORCE_ATTESTATION=true, reject any decision that
-		// doesn't carry a valid platform attestation token. This prevents
-		// rooted/emulated devices from approving actions in production.
-		//
-		// Known-invalid tokens (from AttestationService fallbacks):
-		//   ""                                        → no token sent
-		//   "PENDING_IMPLEMENTATION"                  → legacy placeholder (pre-R5)
-		//   "ATTESTATION_UNAVAILABLE"                 → platform doesn't support it
-		//   "ATTESTATION_ANDROID_PENDING_PLAY_CONSOLE_SETUP" → Play Integrity not configured
-		//   "ATTESTATION_IOS_PENDING_XCODE_SETUP"     → App Attest not configured
 		invalidTokens := map[string]bool{
-			"":                          true,
-			"PENDING_IMPLEMENTATION":    true,
-			"ATTESTATION_UNAVAILABLE":   true,
+			"":                                               true,
+			"PENDING_IMPLEMENTATION":                         true,
+			"ATTESTATION_UNAVAILABLE":                        true,
 			"ATTESTATION_ANDROID_PENDING_PLAY_CONSOLE_SETUP": true,
 			"ATTESTATION_IOS_PENDING_XCODE_SETUP":            true,
 		}
 		if invalidTokens[d.AttestationToken] {
 			if enforceAttestation {
 				log.Printf("[MOBILE][SECURITY] Decision DENIED — invalid attestation token: "+
-					"hold=%s device=%s...%s token=%q",
-					d.HoldRef, d.Ed25519Pub[:8], d.Ed25519Pub[len(d.Ed25519Pub)-4:], d.AttestationToken)
+					"hold=%s device=%s token=%q",
+					d.HoldRef, shortPub(d.Ed25519Pub), d.AttestationToken)
 				result["error"] = "device attestation required — decisions without valid Play Integrity / App Attest token are denied in production"
 				results = append(results, result)
 				continue
 			}
-			// Enforcement is off — log but proceed (development mode).
 			log.Printf("[MOBILE][ATTESTATION] Non-production token accepted (enforcement off): "+
 				"hold=%s token=%q", d.HoldRef, d.AttestationToken)
 		}
 
 		// ── Step 2: Verify Ed25519 signature BEFORE touching nonce ────────
-		// Canonical length-prefixed signing payload:
-		//   <len>:hold_ref\n<len>:decision\n<len>:decision_nonce\n<len>:gateway_timestamp\n<len>:hold_payload_hash
 		signingPayload := fmt.Sprintf(
 			"%d:%s\n%d:%s\n%d:%s\n%d:%s\n%d:%s",
 			len(d.HoldRef), d.HoldRef,
@@ -402,8 +474,8 @@ func HandleBatchDecisions(w http.ResponseWriter, r *http.Request) {
 				ed25519.Verify(ed25519.PublicKey(pubKeyBytes), []byte(legacySigningPayload), sigBytes) {
 				verifiedSigPayload = legacySigningPayload
 			} else {
-				log.Printf("[MOBILE] Signature verification FAILED: hold=%s device=%s...%s",
-					d.HoldRef, d.Ed25519Pub[:8], d.Ed25519Pub[len(d.Ed25519Pub)-4:])
+				log.Printf("[MOBILE] Signature verification FAILED: hold=%s device=%s",
+					d.HoldRef, shortPub(d.Ed25519Pub))
 				result["error"] = "Ed25519 signature verification failed"
 				results = append(results, result)
 				continue
@@ -411,73 +483,55 @@ func HandleBatchDecisions(w http.ResponseWriter, r *http.Request) {
 		}
 		signingPayload = verifiedSigPayload
 
-		// ── Step 2b: Verify ML-DSA-65 PQC signature (hybrid verification) ─
-		// When CICADA_ENFORCE_PQC is true, BOTH classical (Ed25519) and
-		// post-quantum (ML-DSA-65) signatures MUST be present and valid.
-		// This hybrid approach ensures security against quantum adversaries
-		// while maintaining backward compatibility during rollout.
-		//
-		// The ML-DSA-65 signature covers the same signing payload as Ed25519:
-		//   hold_ref|decision|decision_nonce|gateway_timestamp|hold_payload_hash
-		enforcePQC := os.Getenv("CICADA_ENFORCE_PQC") == "true"
-		if d.SignatureMlDsa65 != "" {
-			// ML-DSA-65 signature present — verify it regardless of enforcement mode.
-			// We need the device's ML-DSA public key from the database.
-			var mlDsaPub string
-			err := DB.QueryRow(ctx,
-				`SELECT COALESCE(ml_dsa65_pub, '') FROM mobile_devices WHERE ed25519_pub = $1`,
-				d.Ed25519Pub,
-			).Scan(&mlDsaPub)
-			if err != nil || mlDsaPub == "" {
-				log.Printf("[MOBILE][PQC] ML-DSA-65 signature provided but no public key on file: "+
-					"hold=%s device=%s...%s",
-					d.HoldRef, d.Ed25519Pub[:8], d.Ed25519Pub[len(d.Ed25519Pub)-4:])
-				result["error"] = "ML-DSA-65 signature provided but no public key registered — re-pair required"
-				results = append(results, result)
-				continue
-			}
-
-			if verifyErr := pqc.VerifyMLDSA65(mlDsaPub, []byte(signingPayload), d.SignatureMlDsa65); verifyErr != nil {
-				log.Printf("[MOBILE][PQC] ML-DSA-65 verification FAILED: hold=%s device=%s...%s err=%v",
-					d.HoldRef, d.Ed25519Pub[:8], d.Ed25519Pub[len(d.Ed25519Pub)-4:], verifyErr)
-				result["error"] = "ML-DSA-65 signature verification failed"
-				results = append(results, result)
-				continue
-			}
-			log.Printf("[MOBILE][PQC] ML-DSA-65 verification PASSED: hold=%s device=%s...%s",
-				d.HoldRef, d.Ed25519Pub[:8], d.Ed25519Pub[len(d.Ed25519Pub)-4:])
-		} else if enforcePQC {
-			// Enforcement mode is on but no PQC signature was provided.
-			log.Printf("[MOBILE][PQC] DENIED — ML-DSA-65 signature required but missing: "+
-				"hold=%s device=%s...%s",
-				d.HoldRef, d.Ed25519Pub[:8], d.Ed25519Pub[len(d.Ed25519Pub)-4:])
-			result["error"] = "ML-DSA-65 signature required — PQC enforcement is active"
+		// ── Step 2b: Strict Hybrid ML-DSA-65 PQC verification ─────────────
+		// Enforces strict logical AND (Ed25519 AND ML-DSA-65) whenever the
+		// device has an enrolled ml_dsa65_pub OR CICADA_ENFORCE_PQC=true.
+		if pqcErr := verifyHybridDecisionSignature(signingPayload, mlDsaPub, d.SignatureMlDsa65, enforcePQC); pqcErr != nil {
+			log.Printf("[MOBILE][PQC] DENIED: hold=%s device=%s err=%v",
+				d.HoldRef, shortPub(d.Ed25519Pub), pqcErr)
+			result["error"] = pqcErr.Error()
 			results = append(results, result)
 			continue
 		}
-		// If enforcement is off and no PQC sig provided, proceed with
-		// Ed25519-only verification (backward compatibility during rollout).
+		if mlDsaPub != "" {
+			log.Printf("[MOBILE][PQC] ML-DSA-65 verification PASSED: hold=%s device=%s",
+				d.HoldRef, shortPub(d.Ed25519Pub))
+		}
 
-		// ── Step 3: Verify hold_payload_hash matches stored payload ───────
-		// The expected hash MUST be derived exactly as in the pending-alerts
-		// query above (CIBA payload commitment first, ciphertext digest as
-		// fallback); otherwise every approval for a hold that carries a CIBA
-		// payload hash would be rejected as a mismatch.
-		var storedHash string
+		// ── Step 3: Verify hold exists, is pending & unexpired, bound to device/tenant, and matches hash ──
+		var storedHash, holdTargetDevice, holdTenantID string
+		var requiredVotes int
 		err = DB.QueryRow(ctx,
-			`SELECT COALESCE(car.hold_payload_hash, encode(digest(hp.ciphertext, 'sha256'), 'hex'), '')
+			`SELECT COALESCE(car.hold_payload_hash, encode(digest(hp.ciphertext, 'sha256'), 'hex'), ''),
+			        COALESCE(hp.target_device, ''),
+			        COALESCE(car.tenant_id::text, ''),
+			        COALESCE(car.required_votes, 1)
 			 FROM hold_payloads hp
-			 LEFT JOIN ciba_authorization_requests car ON car.trace_id = hp.hold_ref
-			 WHERE hp.hold_ref = $1`,
-			d.HoldRef,
-		).Scan(&storedHash)
-		// Fail closed: a decision cannot be bound to an action we cannot find.
+			 JOIN ciba_authorization_requests car ON car.trace_id = hp.hold_ref
+			 WHERE hp.hold_ref = $1
+			   AND hp.expires_at > $2
+			   AND car.expires_at > $2
+			   AND car.status = 'pending'`,
+			d.HoldRef, now,
+		).Scan(&storedHash, &holdTargetDevice, &holdTenantID, &requiredVotes)
 		if err != nil || storedHash == "" {
-			log.Printf("[MOBILE] hold_payload_hash UNAVAILABLE: hold=%s err=%v", d.HoldRef, err)
-			result["error"] = "hold payload not found — decision cannot be bound to an action"
+			log.Printf("[MOBILE] Hold unavailable, expired, or resolved: hold=%s err=%v", d.HoldRef, err)
+			result["error"] = "hold not found, expired, or already resolved"
 			results = append(results, result)
 			continue
 		}
+		if requiredVotes < 1 {
+			requiredVotes = 1
+		}
+
+		if authzErr := authorizeHoldDevice(d.Ed25519Pub, deviceTenantID, holdTargetDevice, holdTenantID, requiredVotes); authzErr != nil {
+			log.Printf("[MOBILE][SECURITY] Unauthorized decision rejected: hold=%s device=%s err=%v",
+				d.HoldRef, shortPub(d.Ed25519Pub), authzErr)
+			result["error"] = authzErr.Error()
+			results = append(results, result)
+			continue
+		}
+
 		if subtle.ConstantTimeCompare([]byte(d.HoldPayloadHash), []byte(storedHash)) != 1 {
 			log.Printf("[MOBILE] hold_payload_hash MISMATCH: hold=%s expected=%s got=%s",
 				d.HoldRef, storedHash, d.HoldPayloadHash)
@@ -486,41 +540,32 @@ func HandleBatchDecisions(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		// ── Step 4: Check nonce hasn't been consumed (anti-replay) ────────
-		var consumedAt *time.Time
-		err = DB.QueryRow(ctx,
-			`SELECT consumed_at FROM decision_nonces WHERE nonce = $1`,
-			d.DecisionNonce,
-		).Scan(&consumedAt)
-		if err == nil && consumedAt != nil {
-			result["error"] = "nonce already consumed — replay rejected"
+		// ── Step 4 & 5: Atomically consume nonce (eliminates TOCTOU replay) ──
+		nonceTag, err := DB.Exec(ctx,
+			`INSERT INTO decision_nonces (nonce, hold_ref, consumed_at, consumed_by, expires_at)
+			 VALUES ($1, $2, $3, $4, $5)
+			 ON CONFLICT (nonce) DO UPDATE
+			   SET consumed_at = EXCLUDED.consumed_at,
+			       consumed_by = EXCLUDED.consumed_by
+			   WHERE decision_nonces.consumed_at IS NULL
+			     AND decision_nonces.hold_ref = EXCLUDED.hold_ref
+			     AND decision_nonces.expires_at > EXCLUDED.consumed_at`,
+			d.DecisionNonce, d.HoldRef, now, d.Ed25519Pub, now.Add(24*time.Hour),
+		)
+		if err != nil {
+			log.Printf("[MOBILE] Nonce consumption DB error: hold=%s err=%v", d.HoldRef, err)
+			result["error"] = "nonce consumption failed"
+			results = append(results, result)
+			continue
+		}
+		if nonceTag.RowsAffected() == 0 {
+			result["error"] = "nonce already consumed or invalid — replay rejected"
 			results = append(results, result)
 			continue
 		}
 
-		// ── Step 5: Consume the nonce (ONLY after signature is verified) ──
-		_, _ = DB.Exec(ctx,
-			`INSERT INTO decision_nonces (nonce, hold_ref, consumed_at, consumed_by, expires_at)
-			 VALUES ($1, $2, $3, $4, $5)
-			 ON CONFLICT (nonce) DO UPDATE SET consumed_at = EXCLUDED.consumed_at, consumed_by = EXCLUDED.consumed_by`,
-			d.DecisionNonce, d.HoldRef, now, d.Ed25519Pub, now.Add(24*time.Hour),
-		)
-
-		// ── Step 6: Check quorum requirements ─────────────────────────────
-		// If this hold requires M-of-N approval, record a vote instead of
-		// directly updating the CIBA status.
-		var requiredVotes int
-		err = DB.QueryRow(ctx,
-			`SELECT COALESCE(required_votes, 1) FROM ciba_authorization_requests
-			 WHERE trace_id = $1`,
-			d.HoldRef,
-		).Scan(&requiredVotes)
-		if err != nil {
-			requiredVotes = 1 // Default: single approval
-		}
-
+		// ── Step 6: Quorum handling (requiredVotes loaded atomically in Step 3) ──
 		if requiredVotes > 1 {
-			// M-of-N mode: Record the vote, don't directly approve.
 			_, err = DB.Exec(ctx,
 				`INSERT INTO quorum_votes (hold_ref, device_fingerprint, vote, signature, voted_at)
 				 VALUES ($1, $2, $3, $4, $5)
@@ -533,21 +578,23 @@ func HandleBatchDecisions(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
-			// Check if quorum is now met.
 			var approvalCount int
-			_ = DB.QueryRow(ctx,
+			if err := DB.QueryRow(ctx,
 				`SELECT COUNT(*) FROM quorum_votes
 				 WHERE hold_ref = $1 AND vote = 'APPROVE'`,
 				d.HoldRef,
-			).Scan(&approvalCount)
+			).Scan(&approvalCount); err != nil {
+				result["error"] = "failed to tally quorum votes"
+				results = append(results, result)
+				continue
+			}
 
 			if approvalCount >= requiredVotes {
-				// Quorum met — execute the approval.
 				_, _ = DB.Exec(ctx,
 					`UPDATE ciba_authorization_requests
 					 SET status = 'approved', responded_by = 'quorum',
 					     responded_at = $1, updated_at = $1
-					 WHERE trace_id = $2 AND status = 'pending'`,
+					 WHERE trace_id = $2 AND status = 'pending' AND expires_at > $1`,
 					now, d.HoldRef,
 				)
 				log.Printf("[MOBILE] Quorum met: hold=%s votes=%d/%d",
@@ -568,7 +615,7 @@ func HandleBatchDecisions(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// ── Step 7: Single-approval mode — record directly ────────────────
-		_, err = DB.Exec(ctx,
+		updTag, err := DB.Exec(ctx,
 			`UPDATE ciba_authorization_requests
 			 SET status = CASE WHEN $1 = 'APPROVE' THEN 'approved'
 			                   WHEN $1 = 'REJECT' THEN 'denied'
@@ -576,7 +623,7 @@ func HandleBatchDecisions(w http.ResponseWriter, r *http.Request) {
 			     responded_by = $2,
 			     responded_at = $3,
 			     updated_at = $3
-			 WHERE trace_id = $4 AND status = 'pending'`,
+			 WHERE trace_id = $4 AND status = 'pending' AND expires_at > $3`,
 			d.Decision, d.Ed25519Pub, now, d.HoldRef,
 		)
 		if err != nil {
@@ -584,12 +631,17 @@ func HandleBatchDecisions(w http.ResponseWriter, r *http.Request) {
 			results = append(results, result)
 			continue
 		}
+		if updTag.RowsAffected() == 0 {
+			result["error"] = "hold expired or already resolved"
+			results = append(results, result)
+			continue
+		}
 
 		result["accepted"] = true
 		results = append(results, result)
 
-		log.Printf("[MOBILE] Decision verified+recorded: hold=%s decision=%s device=%s...%s sig=VERIFIED",
-			d.HoldRef, d.Decision, d.Ed25519Pub[:8], d.Ed25519Pub[len(d.Ed25519Pub)-4:])
+		log.Printf("[MOBILE] Decision verified+recorded: hold=%s decision=%s device=%s sig=VERIFIED",
+			d.HoldRef, d.Decision, shortPub(d.Ed25519Pub))
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -597,4 +649,3 @@ func HandleBatchDecisions(w http.ResponseWriter, r *http.Request) {
 		"results":   results,
 	})
 }
-

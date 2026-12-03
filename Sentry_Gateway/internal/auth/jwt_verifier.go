@@ -10,13 +10,14 @@ import (
 
 // EVARPayload maps directly to the exact JSON struct issued by Cicada
 type EVARPayload struct {
-	AgentID                 string            `json:"sub"`
-	CodeHash                string            `json:"hash"`
-	Scopes                  []interface{}     `json:"scopes"` // Generic array unmarshaling from JWT
-	ModelIntended           string            `json:"model"`
-	CertifiedReversalRoutes map[string]interface{} `json:"certified_reversal_routes"` 
-	DataResidencyRegion     string            `json:"region,omitempty"`
-	
+	Type                    string                 `json:"type,omitempty"`
+	AgentID                 string                 `json:"sub"`
+	CodeHash                string                 `json:"hash"`
+	Scopes                  []interface{}          `json:"scopes"` // Generic array unmarshaling from JWT
+	ModelIntended           string                 `json:"model"`
+	CertifiedReversalRoutes map[string]interface{} `json:"certified_reversal_routes"`
+	DataResidencyRegion     string                 `json:"region,omitempty"`
+
 	// Phase H2.2 - Enterprise Identity Federation
 	// Currently, Sentry relies on the X-Cicada-User-Context header for human mapping.
 	// Future: SAML 2.0 assertions will inject the enterprise `human_uid` natively
@@ -46,6 +47,17 @@ func VerifyEVARToken(tokenString string) (*EVARPayload, error) {
 	}
 
 	if claims, ok := token.Claims.(*EVARPayload); ok && token.Valid {
+		// Enforce strict token-type separation: reject JIT session and portal
+		// session JWTs signed by the same Ed25519 root key.
+		if claims.Type != "" && claims.Type != "evar" {
+			return nil, fmt.Errorf("token type %q is not an EVAR", claims.Type)
+		}
+		if claims.Issuer == "cicada-gateway-session" || claims.Issuer == "cicada-federation" {
+			return nil, fmt.Errorf("token issuer %q is not a valid EVAR issuer", claims.Issuer)
+		}
+		if claims.AgentID == "" {
+			return nil, fmt.Errorf("EVAR missing required subject (agent_id)")
+		}
 		return claims, nil
 	}
 

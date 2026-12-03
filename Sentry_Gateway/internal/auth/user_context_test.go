@@ -270,22 +270,16 @@ func TestIsUserContextRequired_False(t *testing.T) {
 	}
 }
 
-// ── ParseUserContext with JWKS fallback ─────────────────────────────────────
+// ── ParseUserContext fail-closed when JWKS is configured ────────────────────
 
-func TestParseUserContext_InvalidJWTFallsBackToPlain(t *testing.T) {
-	// When JWKS is configured but the token is not a valid JWT, we should
-	// fall back to plain identifier mode rather than rejecting.
-	os.Setenv("CICADA_USER_CONTEXT_JWKS_URL", "https://example.com/.well-known/jwks.json")
-	defer os.Unsetenv("CICADA_USER_CONTEXT_JWKS_URL")
+func TestParseUserContext_InvalidJWTFailsClosedWhenJWKSConfigured(t *testing.T) {
+	// When JWKS is configured and the token fails JWT verification,
+	// ParseUserContext MUST fail closed (return nil) and never downgrade
+	// to unverified plain identifier mode.
+	t.Setenv("CICADA_USER_CONTEXT_JWKS_URL", "https://example.com/.well-known/jwks.json")
 
 	result := ParseUserContext("not-a-jwt-token")
-	if result == nil {
-		t.Fatal("expected non-nil result (should fall back to plain mode)")
-	}
-	if result.Verified {
-		t.Error("expected unverified (JWKS fetch will fail)")
-	}
-	if result.Subject != "not-a-jwt-token" {
-		t.Errorf("expected raw value as subject, got %q", result.Subject)
+	if result != nil {
+		t.Fatalf("expected nil (fail closed when JWKS configured), got %+v", result)
 	}
 }

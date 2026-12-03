@@ -37,6 +37,7 @@ func MintEVARToken(spec AgentSpecification) (string, error) {
 	}
 
 	token := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{
+		"type":                      "evar",
 		"sub":                       spec.AgentID,
 		"hash":                      spec.CodeHash,
 		"scopes":                    spec.Scopes,
