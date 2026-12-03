@@ -3789,8 +3789,12 @@ func handleMCPExecution(w http.ResponseWriter, r *http.Request) {
 	}
 	// Honor ForceCIBA on legacy /v1/aegis/mcp/execute (fail closed) (H-09)
 	if mcpPipeRes.ForceCIBA {
-		log.Printf("[MCP] Legacy MCP execution blocked — CIBA human approval required for tool %s: %s", call.ToolName, mcpPipeRes.ForceCIBAReason)
-		writeError(w, fmt.Sprintf(`{"error":"ciba_approval_required","reason":%q}`, mcpPipeRes.ForceCIBAReason), http.StatusForbidden)
+		cibaReason := strings.Join(mcpPipeRes.CIBAReasons, "; ")
+		if cibaReason == "" {
+			cibaReason = "CIBA human approval required"
+		}
+		log.Printf("[MCP] Legacy MCP execution blocked — CIBA human approval required for tool %s: %s", call.ToolName, cibaReason)
+		writeError(w, fmt.Sprintf(`{"error":"ciba_approval_required","reason":%q}`, cibaReason), http.StatusForbidden)
 		return
 	}
 	if mcpResolvedTool != "" {
@@ -4186,6 +4190,10 @@ func handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	// Honor ForceCIBA on /v1/llm/proxy (H-09) — never silently bypass CIBA escalation.
 	if llmPipeRes.ForceCIBA {
+		cibaReason := strings.Join(llmPipeRes.CIBAReasons, "; ")
+		if cibaReason == "" {
+			cibaReason = "CIBA human approval required"
+		}
 		boundHash := ciba.ComputePayloadHash(r.Method, targetURL, bodyBytes)
 		cibaRes := ciba.Authorize(r.Context(), ciba.Request{
 			TraceID:       traceID,
@@ -4194,13 +4202,13 @@ func handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 			ActionSummary: fmt.Sprintf("LLM proxy %s %s", r.Method, targetURL),
 			TargetURL:     targetURL,
 			PayloadHash:   boundHash,
-			RiskScore:     llmPipeRes.RiskScore,
-			RiskReason:    llmPipeRes.ForceCIBAReason,
+			RiskScore:     0.90,
+			RiskReason:    cibaReason,
 		})
 		if !cibaRes.Approved || !ciba.VerifyPayloadHash(cibaRes.PayloadHash, r.Method, targetURL, bodyBytes) {
 			log.Printf("[LLMPROXY] CIBA required and not approved for agent %s trace %s: %s (%s)",
-				agentID, traceID, llmPipeRes.ForceCIBAReason, cibaRes.Status)
-			writeError(w, fmt.Sprintf(`{"error":"ciba_approval_required","reason":%q}`, llmPipeRes.ForceCIBAReason), http.StatusForbidden)
+				agentID, traceID, cibaReason, cibaRes.Status)
+			writeError(w, fmt.Sprintf(`{"error":"ciba_approval_required","reason":%q}`, cibaReason), http.StatusForbidden)
 			return
 		}
 	}
