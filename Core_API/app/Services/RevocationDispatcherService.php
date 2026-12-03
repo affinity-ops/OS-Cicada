@@ -141,32 +141,260 @@ class RevocationDispatcherService
     }
 
     /**
+     * Non-routable / private / reserved IPv4 CIDRs that must never be contacted
+     * by outbound revocation webhooks (H-12).
+     */
+    private const BLOCKED_IPV4_CIDRS = [
+        '0.0.0.0/8',          // "This network"
+        '10.0.0.0/8',         // RFC 1918 private
+        '100.64.0.0/10',      // RFC 6598 CGNAT / shared address space
+        '127.0.0.0/8',        // Loopback
+        '169.254.0.0/16',     // Link-local / cloud IMDS (169.254.169.254)
+        '172.16.0.0/12',      // RFC 1918 private
+        '192.0.0.0/24',       // IETF protocol assignments
+        '192.0.2.0/24',       // TEST-NET-1
+        '192.168.0.0/16',     // RFC 1918 private
+        '198.18.0.0/15',      // Benchmarking
+        '198.51.100.0/24',    // TEST-NET-2
+        '203.0.113.0/24',     // TEST-NET-3
+        '224.0.0.0/4',        // Multicast
+        '240.0.0.0/4',        // Reserved & broadcast (255.255.255.255)
+    ];
+
+    /**
+     * Non-routable / private / reserved IPv6 CIDRs that must never be contacted
+     * by outbound revocation webhooks (H-12).
+     */
+    private const BLOCKED_IPV6_CIDRS = [
+        '::/128',             // Unspecified
+        '::1/128',            // Loopback
+        '::/96',              // Deprecated IPv4-compatible IPv6
+        '::ffff:0:0/96',      // IPv4-mapped IPv6 (prevents ::ffff:127.0.0.1 bypass)
+        '64:ff9b::/96',       // NAT64 well-known prefix
+        '64:ff9b:1::/48',     // NAT64 local-use prefix
+        '100::/64',           // Discard-only
+        '2001:10::/28',       // ORCHID
+        '2001:db8::/32',      // Documentation
+        'fc00::/7',           // Unique Local Address (ULA: fc00::/fd00::)
+        'fe80::/10',          // Link-local
+        'fec0::/10',          // Deprecated site-local
+        'ff00::/8',           // Multicast
+    ];
+
+    /**
+     * Check whether an IPv4 or IPv6 address is strictly a globally routable public IP.
+     */
+    public static function isSafePublicIp(string $ip): bool
+    {
+        $trimmed = trim($ip, " \t\n\r\0\x0B[]");
+        if ($trimmed === '' || filter_var($trimmed, FILTER_VALIDATE_IP) === false) {
+            return false;
+        }
+
+        if (filter_var($trimmed, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
+            return false;
+        }
+
+        $ipBin = @inet_pton($trimmed);
+        if ($ipBin === false) {
+            return false;
+        }
+
+        $cidrs = strlen($ipBin) === 4 ? self::BLOCKED_IPV4_CIDRS : self::BLOCKED_IPV6_CIDRS;
+        foreach ($cidrs as $cidr) {
+            if (self::ipInCidr($ipBin, $cidr)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Resolve both A (IPv4) and AAAA (IPv6) records for a webhook URL and verify
+     * that EVERY resolved IP is strictly public. Returns pinned host/port/IP
+     * metadata suitable for CURLOPT_RESOLVE, or null if the endpoint is unsafe.
+     *
+     * @param callable|null $dnsResolver Optional resolver `fn(string $host): array<int, string>` for testing.
+     * @return array{host: string, port: int, ip: string, ips: array<int, string>}|null
+     */
+    public static function resolveAndValidateEndpoint(string $url, ?callable $dnsResolver = null): ?array
+    {
+        $parsedUrl = parse_url($url);
+        if (!is_array($parsedUrl)) {
+            return null;
+        }
+
+        // Require HTTPS only; reject userinfo to prevent URL parser differentials
+        if (strtolower((string) ($parsedUrl['scheme'] ?? '')) !== 'https') {
+            return null;
+        }
+        if (isset($parsedUrl['user']) || isset($parsedUrl['pass'])) {
+            return null;
+        }
+
+        $rawHost = $parsedUrl['host'] ?? null;
+        if (!is_string($rawHost) || $rawHost === '') {
+            return null;
+        }
+
+        $port = isset($parsedUrl['port']) ? (int) $parsedUrl['port'] : 443;
+        if ($port < 1 || $port > 65535) {
+            return null;
+        }
+
+        $cleanHost = strtolower(trim($rawHost, '[]'));
+        if (
+            $cleanHost === '' ||
+            $cleanHost === 'localhost' ||
+            str_ends_with($cleanHost, '.localhost') ||
+            str_ends_with($cleanHost, '.local') ||
+            str_ends_with($cleanHost, '.internal')
+        ) {
+            return null;
+        }
+
+        // Direct IP literal (IPv4 or IPv6)
+        if (filter_var($cleanHost, FILTER_VALIDATE_IP) !== false) {
+            if (!self::isSafePublicIp($cleanHost)) {
+                return null;
+            }
+            return [
+                'host' => $cleanHost,
+                'port' => $port,
+                'ip'   => $cleanHost,
+                'ips'  => [$cleanHost],
+            ];
+        }
+
+        // Resolve BOTH A (IPv4) and AAAA (IPv6) records
+        $ips = $dnsResolver !== null
+            ? $dnsResolver($cleanHost)
+            : self::resolveAllIps($cleanHost);
+
+        if (!is_array($ips) || count($ips) === 0) {
+            return null;
+        }
+
+        // Every resolved IP MUST be globally routable (prevents dual-stack / multi-record bypass)
+        $validatedIps = [];
+        foreach ($ips as $ip) {
+            if (!is_string($ip) || !self::isSafePublicIp($ip)) {
+                return null;
+            }
+            $validatedIps[] = trim($ip, '[]');
+        }
+
+        return [
+            'host' => $cleanHost,
+            'port' => $port,
+            'ip'   => $validatedIps[0],
+            'ips'  => $validatedIps,
+        ];
+    }
+
+    /**
+     * Build a CURLOPT_RESOLVE pinning entry ("host:port:ip" or "host:port:[ipv6]")
+     * so libcurl connects ONLY to the pre-validated IP (prevents DNS rebinding TOCTOU).
+     */
+    public static function buildCurlResolveEntry(string $host, int $port, string $ip): string
+    {
+        $cleanIp = trim($ip, '[]');
+        $formattedIp = str_contains($cleanIp, ':') ? "[{$cleanIp}]" : $cleanIp;
+        return "{$host}:{$port}:{$formattedIp}";
+    }
+
+    /**
+     * Resolve all A and AAAA records for a hostname.
+     *
+     * @return array<int, string>
+     */
+    private static function resolveAllIps(string $host): array
+    {
+        $ips = [];
+
+        $aRecords = @dns_get_record($host, DNS_A);
+        if (is_array($aRecords)) {
+            foreach ($aRecords as $rec) {
+                if (!empty($rec['ip']) && is_string($rec['ip'])) {
+                    $ips[] = $rec['ip'];
+                }
+            }
+        }
+
+        $aaaaRecords = @dns_get_record($host, DNS_AAAA);
+        if (is_array($aaaaRecords)) {
+            foreach ($aaaaRecords as $rec) {
+                if (!empty($rec['ipv6']) && is_string($rec['ipv6'])) {
+                    $ips[] = $rec['ipv6'];
+                }
+            }
+        }
+
+        return array_values(array_unique($ips));
+    }
+
+    private static function ipInCidr(string $ipBin, string $cidr): bool
+    {
+        [$subnet, $prefixLenStr] = explode('/', $cidr, 2);
+        $subnetBin = @inet_pton($subnet);
+        if ($subnetBin === false || strlen($subnetBin) !== strlen($ipBin)) {
+            return false;
+        }
+
+        $prefixLen = (int) $prefixLenStr;
+        $fullBytes = intdiv($prefixLen, 8);
+        $remBits   = $prefixLen % 8;
+
+        if ($fullBytes > 0 && substr($ipBin, 0, $fullBytes) !== substr($subnetBin, 0, $fullBytes)) {
+            return false;
+        }
+        if ($remBits > 0) {
+            $mask = (0xFF << (8 - $remBits)) & 0xFF;
+            if ((ord($ipBin[$fullBytes]) & $mask) !== (ord($subnetBin[$fullBytes]) & $mask)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
      * Deliver a webhook payload to the configured endpoint with authentication.
      *
      * @throws \Exception on delivery failure
      */
     private static function deliverWebhook(object $webhook, array $payload): void
     {
-        // SSRF protection: validate the endpoint URL at runtime.
-        // This catches endpoints that were valid at creation but now resolve to private IPs.
-        $parsedUrl = parse_url($webhook->endpoint_url);
-        $host = $parsedUrl['host'] ?? null;
-
-        if (!$host || in_array(strtolower($host), ['localhost', '127.0.0.1', '::1', '0.0.0.0'])) {
-            Log::warning("RevocationDispatcher: blocked SSRF attempt to [{$webhook->endpoint_url}]");
-            self::recordFailure($webhook, 'SSRF protection: localhost destination blocked');
+        // SSRF protection (H-12): validate scheme, resolve both A and AAAA records,
+        // reject all non-public IPv4/IPv6 ranges, and pin the validated IP via CURLOPT_RESOLVE.
+        $resolved = self::resolveAndValidateEndpoint((string) $webhook->endpoint_url);
+        if ($resolved === null) {
+            Log::warning("RevocationDispatcher: blocked SSRF or unsafe destination for webhook [{$webhook->id}]");
+            self::recordFailure($webhook, 'SSRF protection: destination URL or resolved IP is not permitted');
             return;
         }
 
-        $resolvedIp = gethostbyname($host);
-        if (filter_var($resolvedIp, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
-            Log::warning("RevocationDispatcher: blocked dispatch to private IP [{$resolvedIp}] for [{$webhook->endpoint_url}]");
-            self::recordFailure($webhook, "SSRF protection: resolved to private IP $resolvedIp");
-            return;
+        $curlOptions = [];
+        if (defined('CURLOPT_RESOLVE')) {
+            $curlOptions[CURLOPT_RESOLVE] = [
+                self::buildCurlResolveEntry($resolved['host'], $resolved['port'], $resolved['ip']),
+            ];
+        }
+        if (defined('CURLOPT_FOLLOWLOCATION')) {
+            $curlOptions[CURLOPT_FOLLOWLOCATION] = false;
+        }
+        if (defined('CURLOPT_PROTOCOLS') && defined('CURLPROTO_HTTPS')) {
+            $curlOptions[CURLOPT_PROTOCOLS] = CURLPROTO_HTTPS;
+        }
+        if (defined('CURLOPT_REDIR_PROTOCOLS')) {
+            $curlOptions[CURLOPT_REDIR_PROTOCOLS] = 0;
         }
 
-        // Build the HTTP request with appropriate authentication.
+        // Build the HTTP request with redirects disabled and resolved IP pinned
         $request = Http::timeout(5)
+            ->withoutRedirecting()
+            ->withOptions(['curl' => $curlOptions])
             ->withHeaders([
                 'Content-Type' => 'application/json',
                 'User-Agent'   => 'Cicada-Revocation-Dispatcher/1.0',
@@ -178,7 +406,7 @@ class RevocationDispatcherService
                 $secret = Crypt::decryptString($webhook->auth_secret);
             } catch (Throwable $e) {
                 Log::error("RevocationDispatcher: failed to decrypt auth_secret for webhook {$webhook->id}");
-                $secret = $webhook->auth_secret; // fallback to raw if not encrypted
+                throw new \RuntimeException('Webhook credential decryption failed');
             }
         }
 
@@ -209,9 +437,10 @@ class RevocationDispatcherService
 
         if ($response->successful()) {
             self::recordSuccess($webhook);
-            Log::info("RevocationDispatcher: delivered to [{$webhook->name}] ({$webhook->endpoint_url}) — HTTP {$response->status()}");
+            Log::info("RevocationDispatcher: delivered to [{$webhook->name}] — HTTP {$response->status()}");
         } else {
-            throw new \Exception("HTTP {$response->status()}: {$response->body()}");
+            // Never log or persist upstream response bodies (prevents SSRF response-oracle leaks)
+            throw new \RuntimeException("Webhook delivery failed with HTTP {$response->status()}");
         }
     }
 

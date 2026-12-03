@@ -112,3 +112,40 @@ func TestVerifyMLDSA65_FeatureFlag(t *testing.T) {
 		t.Fatal("Expected IsMLDSA65Available to return true")
 	}
 }
+
+func TestMLDSA65_ContextDomainSeparation(t *testing.T) {
+	pubB64, privB64, err := pqc.GenerateMLDSA65Keypair()
+	if err != nil {
+		t.Fatalf("GenerateMLDSA65Keypair: %v", err)
+	}
+	msg := []byte("cicada-domain-separated-payload")
+
+	sig, err := pqc.SignMLDSA65WithContext(privB64, msg, []byte(pqc.ContextLicenseV1))
+	if err != nil {
+		t.Fatalf("SignMLDSA65WithContext: %v", err)
+	}
+
+	// Same context succeeds
+	if err := pqc.VerifyMLDSA65WithContext(pubB64, msg, []byte(pqc.ContextLicenseV1), sig); err != nil {
+		t.Fatalf("VerifyMLDSA65WithContext (matching ctx): %v", err)
+	}
+
+	// Different context MUST fail
+	if err := pqc.VerifyMLDSA65WithContext(pubB64, msg, []byte(pqc.ContextBinaryV1), sig); err == nil {
+		t.Fatal("VerifyMLDSA65WithContext MUST fail on mismatched context")
+	}
+
+	// Empty/nil context MUST fail for domain-separated signature
+	if err := pqc.VerifyMLDSA65(pubB64, msg, sig); err == nil {
+		t.Fatal("VerifyMLDSA65 (nil ctx) MUST fail on context-bound signature")
+	}
+
+	// Overlong context (>255 bytes) MUST be rejected per FIPS 204
+	oversized := make([]byte, pqc.MaxContextLen+1)
+	if _, err := pqc.SignMLDSA65WithContext(privB64, msg, oversized); err == nil {
+		t.Fatal("SignMLDSA65WithContext MUST reject context > 255 bytes")
+	}
+	if err := pqc.VerifyMLDSA65WithContext(pubB64, msg, oversized, sig); err == nil {
+		t.Fatal("VerifyMLDSA65WithContext MUST reject context > 255 bytes")
+	}
+}

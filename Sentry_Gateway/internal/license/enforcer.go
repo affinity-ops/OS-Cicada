@@ -7,12 +7,19 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/asai/cicada/sentry/pkg/pqc"
 )
+
+// MaxIssuedAtFutureSkew bounds how far in the future a license's issued_at
+// timestamp may be relative to wall-clock time.
+const MaxIssuedAtFutureSkew = 5 * time.Minute
 
 // Hardcoded Master Public Keys used for enterprise zero-trust enforcement.
 // If the private keys are lost, these values must be updated in a new binary release.
@@ -25,13 +32,15 @@ const (
 var ActiveLicense *LicenseClaims
 
 type LicenseClaims struct {
-	TenantID   string    `json:"tenant_id"`
-	MaxAgents  int       `json:"max_agents"`
-	IssuedAt   time.Time `json:"issued_at"`
-	ExpiresAt  time.Time `json:"expires_at"`
-	Tier       string    `json:"tier"`
-	MeshAccess bool      `json:"mesh_access"`  // Whether this gateway can join the P2P mesh
-	MeshTier   string    `json:"mesh_tier"`    // "standalone", "connected", "enterprise"
+	TenantID     string    `json:"tenant_id"`
+	MaxAgents    int       `json:"max_agents"`
+	IssuedAt     time.Time `json:"issued_at"`
+	ExpiresAt    time.Time `json:"expires_at"`
+	Tier         string    `json:"tier"`
+	LicenseTier  string    `json:"license_tier,omitempty"`   // "root" or "subsidiary"
+	RootTenantID string    `json:"root_tenant_id,omitempty"` // Mandatory when LicenseTier == "subsidiary"
+	MeshAccess   bool      `json:"mesh_access"`              // Whether this gateway can join the P2P mesh
+	MeshTier     string    `json:"mesh_tier"`                // "standalone", "connected", "enterprise"
 }
 
 type SignedLicense struct {
@@ -40,85 +49,141 @@ type SignedLicense struct {
 	SignatureMLDSA65 string `json:"sig_mldsa65"`
 }
 
-// EnforceOrDie reads the .lic file provided at boot, verifies both the classical
-// and post-quantum cryptographic signatures, checks expiration, and halts the binary
-// if any check fails.
-func EnforceOrDie(licensePath string) {
-	// DEV MODE BYPASS — for local development and standalone simulation only.
-	// Set CICADA_DEV_MODE=true or CICADA_SIMULATION_MODE=true to boot the gateway without a .lic file.
-	// Production appliance binaries MUST NOT have this flag set.
-	if os.Getenv("CICADA_DEV_MODE") == "true" || os.Getenv("CICADA_SIMULATION_MODE") == "true" {
-		log.Printf("[LICENSING] ⚠️  DEV MODE — bypassing license verification. DO NOT USE IN PRODUCTION.")
-		ActiveLicense = &LicenseClaims{
-			TenantID:   "dev-tenant",
-			MaxAgents:  9999,
-			IssuedAt:   time.Now(),
-			ExpiresAt:  time.Now().AddDate(1, 0, 0),
-			Tier:       "enterprise",
-			MeshAccess: true,
-			MeshTier:   "enterprise",
+// ValidateClaims enforces temporal and structural license invariants:
+//   - IssuedAt must not be more than MaxIssuedAtFutureSkew (5m) in the future.
+//   - ExpiresAt must be present and strictly in the future.
+//   - Subsidiary licenses must specify RootTenantID.
+func ValidateClaims(claims *LicenseClaims, now time.Time) error {
+	if claims == nil {
+		return errors.New("license claims are nil")
+	}
+	nowUTC := now.UTC()
+	if !claims.IssuedAt.IsZero() && claims.IssuedAt.After(nowUTC.Add(MaxIssuedAtFutureSkew)) {
+		return fmt.Errorf("license issued_at %s is more than %s in the future",
+			claims.IssuedAt.Format(time.RFC3339), MaxIssuedAtFutureSkew)
+	}
+	if claims.ExpiresAt.IsZero() {
+		return errors.New("license missing expires_at")
+	}
+	if nowUTC.After(claims.ExpiresAt) {
+		return fmt.Errorf("license for tenant %q expired on %s",
+			claims.TenantID, claims.ExpiresAt.Format(time.RFC1123))
+	}
+	if claims.LicenseTier == "subsidiary" && strings.TrimSpace(claims.RootTenantID) == "" {
+		return errors.New("subsidiary license missing required root_tenant_id")
+	}
+	return nil
+}
+
+// Enforce loads and verifies the license file (or activates a dev license ONLY
+// when licensePath is empty and CICADA_DEV_MODE or CICADA_SIMULATION_MODE is true).
+// If licensePath is explicitly provided, dev/simulation flags NEVER bypass
+// cryptographic verification (H-03).
+func Enforce(licensePath string) error {
+	trimmedPath := strings.TrimSpace(licensePath)
+
+	// DEV MODE BYPASS — strictly allowed ONLY when no --license path was passed.
+	// If an operator explicitly passes --license <path>, the file MUST be
+	// cryptographically verified even if CICADA_DEV_MODE/CICADA_SIMULATION_MODE is set.
+	if trimmedPath == "" {
+		if os.Getenv("CICADA_DEV_MODE") == "true" || os.Getenv("CICADA_SIMULATION_MODE") == "true" {
+			log.Printf("[LICENSING] ⚠️  DEV MODE — bypassing license verification (no --license path provided). DO NOT USE IN PRODUCTION.")
+			ActiveLicense = &LicenseClaims{
+				TenantID:   "dev-tenant",
+				MaxAgents:  9999,
+				IssuedAt:   time.Now().UTC(),
+				ExpiresAt:  time.Now().UTC().AddDate(1, 0, 0),
+				Tier:       "enterprise",
+				MeshAccess: true,
+				MeshTier:   "enterprise",
+			}
+			log.Printf("[LICENSING] Dev license active: TenantID=%s, MaxAgents=%d, MeshAccess=%v",
+				ActiveLicense.TenantID, ActiveLicense.MaxAgents, ActiveLicense.MeshAccess)
+			return nil
 		}
-		log.Printf("[LICENSING] Dev license active: TenantID=%s, MaxAgents=%d, MeshAccess=%v",
-			ActiveLicense.TenantID, ActiveLicense.MaxAgents, ActiveLicense.MeshAccess)
-		return
+		return errors.New("no license file path provided and neither CICADA_DEV_MODE nor CICADA_SIMULATION_MODE is enabled")
 	}
 
 	log.Printf("[LICENSING] Initialising Enterprise Zero-Trust License Verification...")
 
-	data, err := os.ReadFile(licensePath)
+	data, err := os.ReadFile(trimmedPath)
 	if err != nil {
-		log.Fatalf("[FATAL] [LICENSING] Could not read license file at %s: %v. The Sentry Gateway cannot boot without a valid license.", licensePath, err)
+		return fmt.Errorf("could not read license file at %s: %w", trimmedPath, err)
 	}
 
 	var lic SignedLicense
 	if err := json.Unmarshal(data, &lic); err != nil {
-		log.Fatalf("[FATAL] [LICENSING] License file is corrupt or invalid JSON: %v", err)
+		return fmt.Errorf("license file is corrupt or invalid JSON: %w", err)
 	}
 
 	// 1. Reconstruct the payload bytes
 	payloadBytes, err := base64.StdEncoding.DecodeString(lic.PayloadB64)
 	if err != nil {
-		log.Fatalf("[FATAL] [LICENSING] License payload encoding invalid: %v", err)
+		return fmt.Errorf("license payload encoding invalid: %w", err)
 	}
 
 	// 2. Verify Classical Ed25519 Signature
 	edPubBytes, err := base64.StdEncoding.DecodeString(masterEd25519Pub)
 	if err != nil {
-		log.Fatalf("[FATAL] [LICENSING] Hardcoded Ed25519 public key is invalid")
+		return errors.New("hardcoded Ed25519 public key is invalid")
 	}
-	
+
 	sigBytes, sigErr := base64.StdEncoding.DecodeString(lic.SignatureEd25519)
 	if sigErr != nil || !ed25519.Verify(ed25519.PublicKey(edPubBytes), payloadBytes, sigBytes) {
-		log.Fatalf("[FATAL] [LICENSING] Classical Ed25519 verification FAILED. The license has been tampered with or is forged.")
+		return errors.New("classical Ed25519 verification FAILED — license tampered or forged")
 	}
 
 	// 3. Verify Post-Quantum ML-DSA-65 Signature
-	err = pqc.VerifyMLDSA65(masterMLDSA65Pub, payloadBytes, lic.SignatureMLDSA65)
-	if err != nil {
-		log.Fatalf("[FATAL] [LICENSING] Post-Quantum ML-DSA-65 verification FAILED: %v", err)
+	if err := pqc.VerifyMLDSA65(masterMLDSA65Pub, payloadBytes, lic.SignatureMLDSA65); err != nil {
+		return fmt.Errorf("post-quantum ML-DSA-65 verification FAILED: %w", err)
 	}
 
 	// 4. Parse the claims
 	var claims LicenseClaims
 	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
-		log.Fatalf("[FATAL] [LICENSING] Could not parse verified license claims: %v", err)
+		return fmt.Errorf("could not parse verified license claims: %w", err)
 	}
 
-	// 5. Check Expiration
-	if time.Now().UTC().After(claims.ExpiresAt) {
-		log.Fatalf("[FATAL] [LICENSING] License for Tenant '%s' EXPIRED on %s. Gateway boot halted.", claims.TenantID, claims.ExpiresAt.Format(time.RFC1123))
+	// 5. Validate IssuedAt future skew, expiration, and tier invariants
+	if err := ValidateClaims(&claims, time.Now().UTC()); err != nil {
+		return err
 	}
 
 	ActiveLicense = &claims
 
 	log.Printf("[LICENSING] ✅ Cryptographic verification passed. PQC Hybrid signatures valid.")
-	log.Printf("[LICENSING] ✅ License active for Tenant: %s (Tier: %s, Max Agents: %d, Expires: %s)",
-		claims.TenantID, claims.Tier, claims.MaxAgents, claims.ExpiresAt.Format("2006-01-02"))
+	log.Printf("[LICENSING] ✅ License active for Tenant: %s (Tier: %s, LicenseTier: %s, Max Agents: %d, Expires: %s)",
+		claims.TenantID, claims.Tier, claims.LicenseTier, claims.MaxAgents, claims.ExpiresAt.Format("2006-01-02"))
 	if claims.MeshAccess {
 		log.Printf("[LICENSING] ✅ Mesh access granted (tier: %s)", claims.MeshTier)
 	} else {
 		log.Printf("[LICENSING] Mesh access not included in license — gateway will operate standalone")
 	}
+	return nil
+}
+
+// EnforceOrDie reads the .lic file provided at boot, verifies both the classical
+// and post-quantum cryptographic signatures, checks expiration, and halts the binary
+// if any check fails.
+func EnforceOrDie(licensePath string) {
+	if err := Enforce(licensePath); err != nil {
+		log.Fatalf("[FATAL] [LICENSING] %v. Gateway boot halted.", err)
+	}
+}
+
+// IsExpired performs a runtime check on ActiveLicense expiration (M-01).
+// Returns true if no license is loaded, ExpiresAt is missing, or the license has expired.
+func IsExpired() bool {
+	if ActiveLicense == nil || ActiveLicense.ExpiresAt.IsZero() {
+		return true
+	}
+	return time.Now().UTC().After(ActiveLicense.ExpiresAt)
+}
+
+// ValidateActive performs a runtime validity check on ActiveLicense (M-01),
+// verifying that a license is active, not expired, and has valid timestamps.
+func ValidateActive() error {
+	return ValidateClaims(ActiveLicense, time.Now().UTC())
 }
 
 // GetMaxAgents returns the capacity limit enforced by the current license.
@@ -126,13 +191,19 @@ func GetMaxAgents() int {
 	if ActiveLicense == nil {
 		return 0
 	}
+	if !ActiveLicense.ExpiresAt.IsZero() && time.Now().UTC().After(ActiveLicense.ExpiresAt) {
+		return 0
+	}
 	return ActiveLicense.MaxAgents
 }
 
 // MeshAllowed returns true if the current license grants mesh access.
-// If no license is loaded (shouldn't happen in production), returns false.
+// If no license is loaded or the license is expired, returns false.
 func MeshAllowed() bool {
 	if ActiveLicense == nil {
+		return false
+	}
+	if !ActiveLicense.ExpiresAt.IsZero() && time.Now().UTC().After(ActiveLicense.ExpiresAt) {
 		return false
 	}
 	return ActiveLicense.MeshAccess
@@ -141,6 +212,9 @@ func MeshAllowed() bool {
 // GetMeshTier returns the mesh tier from the current license.
 func GetMeshTier() string {
 	if ActiveLicense == nil {
+		return "standalone"
+	}
+	if !ActiveLicense.ExpiresAt.IsZero() && time.Now().UTC().After(ActiveLicense.ExpiresAt) {
 		return "standalone"
 	}
 	if ActiveLicense.MeshTier == "" {

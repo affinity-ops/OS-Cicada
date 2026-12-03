@@ -110,6 +110,11 @@ import Security
         )
         pqChannel.setMethodCallHandler { call, result in
             switch call.method {
+            case "isAvailable":
+                // liboqs is statically linked into the iOS Runner via OqsBridge.c.
+                // Matching Android MainActivity.kt's "isAvailable" probe so
+                // MlDsaService.init() detects native PQC availability on iOS.
+                result(true)
             case "signMlDsa65":
                 guard let args = call.arguments as? [String: Any],
                       let message = (args["message"] as? FlutterStandardTypedData)?.data,

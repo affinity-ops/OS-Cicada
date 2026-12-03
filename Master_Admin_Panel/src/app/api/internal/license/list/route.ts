@@ -1,10 +1,16 @@
 // © 2026 Patrick Matthews (Affinity Ops / Affinity Smart AI)
 // SPDX-License-Identifier: Apache-2.0
 
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { getDb, initSchema, migrateFromJson } from '../../../../../lib/db';
+import { verifyMasterSession } from '../../../../../lib/session';
 
-export async function GET() {
+export async function GET(request: NextRequest) {
+  const claims = await verifyMasterSession(request.cookies.get('cicada_master_session')?.value);
+  if (!claims) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
   try {
     initSchema();
     migrateFromJson();

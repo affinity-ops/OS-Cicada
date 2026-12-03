@@ -23,7 +23,8 @@ class MlDsaService {
   static const _channel = MethodChannel('com.cicada.sentinel/post_quantum');
 
   /// Whether liboqs is available on this device.
-  bool _nativeAvailable = true;
+  /// Defaults to false (fail-closed) until [init] confirms native support.
+  bool _nativeAvailable = false;
 
   /// In-memory copies of the key pair (loaded from secure storage).
   Uint8List? _secretKey;
@@ -37,13 +38,13 @@ class MlDsaService {
   Future<void> init() async {
     try {
       final result = await _channel.invokeMethod<bool>('isAvailable');
-      _nativeAvailable = result ?? false;
+      _nativeAvailable = result == true;
     } on MissingPluginException {
       _nativeAvailable = false;
-    } on PlatformException catch (e) {
-      if (e.code == 'PQ_NOT_AVAILABLE') {
-        _nativeAvailable = false;
-      }
+    } on PlatformException {
+      _nativeAvailable = false;
+    } catch (_) {
+      _nativeAvailable = false;
     }
   }
 

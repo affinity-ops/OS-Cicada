@@ -224,33 +224,11 @@ class RevocationWebhookController extends Controller
     }
 
     /**
-     * SSRF protection: validate that a URL resolves to a public IP over HTTPS.
+     * SSRF protection: validate that a URL is HTTPS and resolves exclusively
+     * to globally routable public IPv4/IPv6 addresses.
      */
     private function isValidExternalUrl(string $url): bool
     {
-        $parsed = parse_url($url);
-
-        // Must be HTTPS
-        if (($parsed['scheme'] ?? '') !== 'https') {
-            return false;
-        }
-
-        $host = $parsed['host'] ?? null;
-        if (!$host) {
-            return false;
-        }
-
-        // Block known local hosts
-        if (in_array(strtolower($host), ['localhost', '127.0.0.1', '::1', '0.0.0.0'])) {
-            return false;
-        }
-
-        // Resolve and check for private IPs
-        $resolvedIp = gethostbyname($host);
-        if (filter_var($resolvedIp, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
-            return false;
-        }
-
-        return true;
+        return \App\Services\RevocationDispatcherService::resolveAndValidateEndpoint($url) !== null;
     }
 }

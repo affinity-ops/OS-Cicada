@@ -55,3 +55,7 @@ Or via the fleet startup script:
 ## Logs
 
 When run via `start_fleet.sh`, logs are written to `logs/shadow_sandbox.log`.
+
+## Authentication
+
+`/sandbox/proxy` and `/sandbox/events` require `X-Gateway-Secret` equal to `GATEWAY_INTERNAL_KEY` (constant-time compare; `CICADA_INTERNAL_KEY` accepted as a legacy alias). If no key is configured the endpoints return `503` (fail closed) unless `CICADA_DEV_MODE=true` is set explicitly. `/health` stays open.

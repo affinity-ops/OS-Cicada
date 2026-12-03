@@ -159,9 +159,12 @@ class _DeviceInfoScreenState extends State<DeviceInfoScreen> {
       AppConstants.keyX25519Public,
       AppConstants.keyTenantId,
       AppConstants.keyGatewayUrl,
+      AppConstants.keyPinnedGatewayPubKey,
       AppConstants.keyPairedAt,
       AppConstants.keyLastKeyRotation,
       AppConstants.keyPushToken,
+      'aegis_ml_dsa65_secret',
+      'aegis_ml_dsa65_public',
     ]) {
       await storage.delete(key);
     }

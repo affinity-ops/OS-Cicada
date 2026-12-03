@@ -105,9 +105,9 @@ func TestDevModeBypass(t *testing.T) {
 	// Set dev mode to true
 	os.Setenv("CICADA_DEV_MODE", "true")
 
-	// Call EnforceOrDie with arbitrary path (should bypass and not read file)
+	// Call EnforceOrDie with NO license path (should activate dev license)
 	ActiveLicense = nil
-	EnforceOrDie("non_existent_file.lic")
+	EnforceOrDie("")
 
 	if ActiveLicense == nil {
 		t.Fatal("EnforceOrDie did not set ActiveLicense under CICADA_DEV_MODE")
@@ -130,5 +130,83 @@ func TestDevModeBypass(t *testing.T) {
 	}
 	if ActiveLicense.ExpiresAt.Before(time.Now()) {
 		t.Error("Expected license to be valid (not expired)")
+	}
+}
+
+func TestDevMode_NeverBypassesExplicitLicensePath(t *testing.T) {
+	origActiveLicense := ActiveLicense
+	defer func() { ActiveLicense = origActiveLicense }()
+
+	t.Setenv("CICADA_DEV_MODE", "true")
+	t.Setenv("CICADA_SIMULATION_MODE", "true")
+	ActiveLicense = nil
+
+	if err := Enforce("non_existent_file.lic"); err == nil {
+		t.Fatal("Enforce MUST fail closed when an explicit --license path is provided, even in dev/simulation mode")
+	}
+	if ActiveLicense != nil {
+		t.Fatal("ActiveLicense must remain nil when explicit license verification fails")
+	}
+}
+
+func TestRuntimeExpiryAndIssuedAtSkew(t *testing.T) {
+	origActiveLicense := ActiveLicense
+	defer func() { ActiveLicense = origActiveLicense }()
+
+	now := time.Now().UTC()
+
+	// Valid active license with LicenseTier & RootTenantID preserved
+	ActiveLicense = &LicenseClaims{
+		TenantID:     "sub-tenant",
+		MaxAgents:    25,
+		IssuedAt:     now.Add(-time.Minute),
+		ExpiresAt:    now.Add(time.Hour),
+		Tier:         "enterprise",
+		LicenseTier:  "subsidiary",
+		RootTenantID: "root-hq",
+		MeshAccess:   true,
+		MeshTier:     "enterprise",
+	}
+	if IsExpired() {
+		t.Fatal("active license should not be reported expired")
+	}
+	if err := ValidateActive(); err != nil {
+		t.Fatalf("ValidateActive failed on valid license: %v", err)
+	}
+	if ActiveLicense.LicenseTier != "subsidiary" || ActiveLicense.RootTenantID != "root-hq" {
+		t.Fatalf("expected LicenseTier/RootTenantID preserved, got %+v", ActiveLicense)
+	}
+
+	// Expired license fails closed dynamically
+	ActiveLicense.ExpiresAt = now.Add(-time.Second)
+	if !IsExpired() {
+		t.Fatal("expired license MUST report IsExpired() == true")
+	}
+	if err := ValidateActive(); err == nil {
+		t.Fatal("ValidateActive MUST return error for expired license")
+	}
+	if GetMaxAgents() != 0 || MeshAllowed() || GetMeshTier() != "standalone" {
+		t.Fatal("entitlement helpers MUST fail closed when ActiveLicense is expired")
+	}
+
+	// IssuedAt >5m in the future rejected
+	futureClaims := &LicenseClaims{
+		TenantID:  "future-tenant",
+		IssuedAt:  now.Add(6 * time.Minute),
+		ExpiresAt: now.Add(24 * time.Hour),
+	}
+	if err := ValidateClaims(futureClaims, now); err == nil {
+		t.Fatal("ValidateClaims MUST reject IssuedAt >5m in the future")
+	}
+
+	// Subsidiary license without RootTenantID rejected
+	badSub := &LicenseClaims{
+		TenantID:    "sub-no-root",
+		IssuedAt:    now,
+		ExpiresAt:   now.Add(time.Hour),
+		LicenseTier: "subsidiary",
+	}
+	if err := ValidateClaims(badSub, now); err == nil {
+		t.Fatal("ValidateClaims MUST reject subsidiary license missing RootTenantID")
 	}
 }

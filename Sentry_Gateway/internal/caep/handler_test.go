@@ -353,3 +353,59 @@ func TestActionToRiskScore(t *testing.T) {
 		t.Errorf("Log risk: expected 0.30, got %f", s)
 	}
 }
+
+func TestHandler_RejectsMissingOrNonPositiveIatAndReplayedJTI(t *testing.T) {
+	t.Setenv("CICADA_DEV_MODE", "true")
+	t.Setenv("CICADA_CAEP_WEBHOOK_SECRET", "")
+	t.Setenv("CICADA_CAEP_TRUSTED_ISSUERS", "")
+
+	handler := Handler(nil, nil)
+
+	// 1. Missing / zero iat MUST be rejected (M-02)
+	zeroIat := SecurityEventToken{
+		Iss: "https://idp.example.com",
+		Iat: 0,
+		Jti: "jti-zero-iat",
+		Events: map[string]json.RawMessage{
+			"https://schemas.openid.net/secevent/caep/event-type/token-claims-change": json.RawMessage(`{"subject":{"agent_id":"agent-z"}}`),
+		},
+	}
+	b0, _ := json.Marshal(zeroIat)
+	rr0 := httptest.NewRecorder()
+	handler.ServeHTTP(rr0, httptest.NewRequest(http.MethodPost, "/v1/sso/caep/webhook", bytes.NewReader(b0)))
+	if rr0.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for iat=0, got %d: %s", rr0.Code, rr0.Body.String())
+	}
+
+	// 2. Negative iat MUST be rejected
+	negIat := zeroIat
+	negIat.Iat = -100
+	negIat.Jti = "jti-neg-iat"
+	bNeg, _ := json.Marshal(negIat)
+	rrNeg := httptest.NewRecorder()
+	handler.ServeHTTP(rrNeg, httptest.NewRequest(http.MethodPost, "/v1/sso/caep/webhook", bytes.NewReader(bNeg)))
+	if rrNeg.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for negative iat, got %d: %s", rrNeg.Code, rrNeg.Body.String())
+	}
+
+	// 3. Valid SET accepted once, replay with same jti rejected with 409 Conflict (M-02)
+	validSET := SecurityEventToken{
+		Iss: "https://idp.example.com",
+		Iat: time.Now().Unix(),
+		Jti: "jti-replay-check-1",
+		Events: map[string]json.RawMessage{
+			"https://schemas.openid.net/secevent/caep/event-type/token-claims-change": json.RawMessage(`{"subject":{"agent_id":"agent-r"}}`),
+		},
+	}
+	bValid, _ := json.Marshal(validSET)
+	rr1 := httptest.NewRecorder()
+	handler.ServeHTTP(rr1, httptest.NewRequest(http.MethodPost, "/v1/sso/caep/webhook", bytes.NewReader(bValid)))
+	if rr1.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for first SET delivery, got %d: %s", rr1.Code, rr1.Body.String())
+	}
+	rr2 := httptest.NewRecorder()
+	handler.ServeHTTP(rr2, httptest.NewRequest(http.MethodPost, "/v1/sso/caep/webhook", bytes.NewReader(bValid)))
+	if rr2.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for replayed SET jti, got %d: %s", rr2.Code, rr2.Body.String())
+	}
+}

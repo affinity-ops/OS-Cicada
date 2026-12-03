@@ -781,7 +781,9 @@ class DashboardController extends Controller
     {
         try {
             $sandboxHost = config('cicada.sandbox_url');
-            $response = \Illuminate\Support\Facades\Http::timeout(5)->get("{$sandboxHost}/sandbox/events");
+            $response = \Illuminate\Support\Facades\Http::timeout(5)
+                ->withHeaders(['X-Gateway-Secret' => (string) env('GATEWAY_INTERNAL_KEY', '')])
+                ->get("{$sandboxHost}/sandbox/events");
 
             if (!$response->successful()) {
                 return response()->json([

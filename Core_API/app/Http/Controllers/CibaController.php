@@ -183,92 +183,200 @@ class CibaController extends Controller
         ]);
     }
 
+    private const REGISTER_MAX_SKEW_SECONDS = 300;
+
+    /**
+     * Build the canonical Ed25519 signing payload for a CIBA device response.
+     * Binds decision (APPROVE|DENY), traceId, created_at, and hold_payload_hash
+     * so a DENY signature can never be replayed as APPROVE or across holds.
+     */
+    public static function buildResponseSigningPayload(
+        string $decision,
+        string $traceId,
+        string $createdAtIso,
+        string $holdPayloadHash
+    ): string {
+        return strtoupper($decision) . ':' . $traceId . ':' . $createdAtIso . ':' . $holdPayloadHash;
+    }
+
+    /**
+     * Verify a base64-encoded detached Ed25519 signature safely (validating exact
+     * key and signature byte lengths before invoking libsodium).
+     */
+    public static function verifyEd25519Detached(string $signatureB64, string $message, string $publicKeyB64): bool
+    {
+        $rawSig = base64_decode($signatureB64, true);
+        $rawPub = base64_decode($publicKeyB64, true);
+
+        if (
+            $rawSig === false ||
+            $rawPub === false ||
+            strlen($rawSig) !== SODIUM_CRYPTO_SIGN_BYTES ||
+            strlen($rawPub) !== SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES
+        ) {
+            return false;
+        }
+
+        return sodium_crypto_sign_verify_detached($rawSig, $message, $rawPub);
+    }
+
     public function respond(Request $request, string $traceId)
     {
         $validated = $request->validate([
-            'decision' => 'required|in:approve,deny',
-            'device_signature' => 'required|string',
-            'device_public_key' => 'required|string',
-            'responded_at' => 'required|date',
-            'payload_hash' => 'nullable|string|max:128',
+            'decision'          => 'required|in:approve,deny',
+            'device_signature'  => 'required|string|max:512',
+            'device_public_key' => 'required|string|max:512',
+            'responded_at'      => 'required|date',
+            'payload_hash'      => 'required|string|min:1|max:128',
         ]);
 
-        $cibaRequest = CibaAuthorizationRequest::findOrFail($traceId);
+        $cibaRequest = DB::table('ciba_authorization_requests')
+            ->where('trace_id', $traceId)
+            ->first();
 
-        if (!empty($cibaRequest->hold_payload_hash) && !empty($validated['payload_hash'])) {
-            if (!hash_equals($cibaRequest->hold_payload_hash, $validated['payload_hash'])) {
-                return response()->json(['error' => 'Payload hash mismatch'], 403);
-            }
+        if (!$cibaRequest) {
+            return response()->json(['error' => 'CIBA request not found'], 404);
         }
-        
-        // Find device by public key and owner
-        $device = Device::where('public_key', $validated['device_public_key'])
-            ->where('owner_id', $cibaRequest->owner_id)
+
+        // Enforce pending state and non-expired TTL before accepting any decision
+        if ($cibaRequest->status !== 'pending') {
+            return response()->json(['error' => 'CIBA request is no longer pending'], 409);
+        }
+
+        $now = Carbon::now();
+        if (empty($cibaRequest->expires_at) || Carbon::parse($cibaRequest->expires_at)->lte($now)) {
+            DB::table('ciba_authorization_requests')
+                ->where('trace_id', $traceId)
+                ->where('status', 'pending')
+                ->update([
+                    'status'     => 'expired',
+                    'updated_at' => $now,
+                ]);
+            return response()->json(['error' => 'CIBA request has expired'], 410);
+        }
+
+        // Fail closed on missing or mismatched hold_payload_hash (constant-time)
+        if (
+            empty($cibaRequest->hold_payload_hash) ||
+            !hash_equals((string) $cibaRequest->hold_payload_hash, (string) $validated['payload_hash'])
+        ) {
+            return response()->json(['error' => 'Payload hash mismatch'], 403);
+        }
+
+        // Tenant-scoped device lookup: device must belong to a contact in the hold's tenant
+        $device = DB::table('devices')
+            ->join('contacts', 'devices.owner_id', '=', 'contacts.id')
+            ->where('devices.public_key', $validated['device_public_key'])
+            ->where('contacts.tenant_id', $cibaRequest->tenant_id)
+            ->select('devices.id', 'devices.owner_id', 'devices.public_key')
             ->first();
 
         if (!$device) {
-            return response()->json(['error' => 'Unregistered device'], 403);
+            return response()->json(['error' => 'Unregistered or unauthorized device'], 403);
         }
 
-        // Verify signature
-        $message = "APPROVE:{$traceId}:{$cibaRequest->created_at->toIso8601String()}";
-        $isValid = sodium_crypto_sign_verify_detached(
-            base64_decode($validated['device_signature']),
-            $message,
-            base64_decode($device->public_key)
+        // If the hold was pre-pinned to a specific public key, enforce exact match
+        if (!empty($cibaRequest->ed25519_pub) && !hash_equals((string) $cibaRequest->ed25519_pub, (string) $device->public_key)) {
+            return response()->json(['error' => 'Device not authorized for this hold'], 403);
+        }
+
+        // Verify detached Ed25519 signature over decision + traceId + created_at + hold_payload_hash
+        $createdAtIso = Carbon::parse($cibaRequest->created_at)->toIso8601String();
+        $message = self::buildResponseSigningPayload(
+            $validated['decision'],
+            $traceId,
+            $createdAtIso,
+            (string) $cibaRequest->hold_payload_hash
         );
 
-        if (!$isValid) {
+        if (!self::verifyEd25519Detached($validated['device_signature'], $message, (string) $device->public_key)) {
             return response()->json(['error' => 'Invalid signature'], 403);
         }
 
-        $cibaRequest->update([
-            'status' => $validated['decision'],
-            'responded_at' => now(),
-            'device_id' => $device->id,
-            'responded_by' => $cibaRequest->owner_id,
-        ]);
+        $newStatus = $validated['decision'] === 'approve' ? 'approved' : 'denied';
 
-        return response()->json(['status' => 'success']);
+        // Atomic conditional update to prevent double-resolution or expiry TOCTOU
+        $updated = DB::table('ciba_authorization_requests')
+            ->where('trace_id', $traceId)
+            ->where('status', 'pending')
+            ->where('expires_at', '>', $now)
+            ->update([
+                'status'            => $newStatus,
+                'responded_at'      => $now,
+                'responded_by'      => $device->owner_id,
+                'signature_ed25519' => $validated['device_signature'],
+                'ed25519_pub'       => $device->public_key,
+                'updated_at'        => $now,
+            ]);
+
+        if ($updated !== 1) {
+            return response()->json(['error' => 'CIBA request already resolved or expired'], 409);
+        }
+
+        return response()->json([
+            'status'   => 'success',
+            'decision' => $newStatus,
+        ]);
     }
 
     public function registerDevice(Request $request)
     {
+        // Require authenticated portal session (enforced via portal.auth middleware)
+        $authContactId = $request->attributes->get('portal_contact_id');
+        $authTenantId  = $request->attributes->get('portal_tenant_id');
+        if (!is_string($authContactId) || $authContactId === '' || !is_string($authTenantId) || $authTenantId === '') {
+            return response()->json(['error' => 'Authentication required to register device'], 401);
+        }
+
         $validated = $request->validate([
-            'public_key' => 'required|string|max:512',
-            'device_name' => 'required|string|max:100',
-            'owner_id' => 'required|string|uuid',
-            'device_signature' => 'required|string',
-            'registered_at' => 'required|date',
+            'public_key'       => 'required|string|max:512',
+            'device_name'      => 'required|string|max:100',
+            'owner_id'         => 'sometimes|string|uuid',
+            'device_signature' => 'required|string|max:512',
+            'registered_at'    => 'required|date',
         ]);
 
-        $owner = Contact::findOrFail($validated['owner_id']);
-        
-        // Verify device signature
-        $message = "REGISTER:{$validated['owner_id']}:{$validated['registered_at']}";
-        $isValid = sodium_crypto_sign_verify_detached(
-            base64_decode($validated['device_signature']),
-            $message,
-            base64_decode($validated['public_key'])
-        );
+        // Prevent horizontal privilege escalation: callers may only register devices for themselves
+        if (isset($validated['owner_id']) && !hash_equals($authContactId, (string) $validated['owner_id'])) {
+            return response()->json(['error' => 'Forbidden: cannot register a device for another user'], 403);
+        }
 
-        if (!$isValid) {
+        $owner = DB::table('contacts')
+            ->where('id', $authContactId)
+            ->where('tenant_id', $authTenantId)
+            ->first();
+
+        if (!$owner) {
+            return response()->json(['error' => 'Authenticated contact not found in tenant'], 403);
+        }
+
+        // Enforce freshness of registration timestamp to prevent signature replay
+        $registeredAt = Carbon::parse($validated['registered_at']);
+        if (abs(Carbon::now()->diffInSeconds($registeredAt, false)) > self::REGISTER_MAX_SKEW_SECONDS) {
+            return response()->json(['error' => 'Registration timestamp outside allowed clock skew'], 403);
+        }
+
+        // Verify device possession signature over authenticated owner_id + registered_at
+        $message = "REGISTER:{$owner->id}:{$validated['registered_at']}";
+        if (!self::verifyEd25519Detached($validated['device_signature'], $message, $validated['public_key'])) {
             return response()->json(['error' => 'Invalid device signature'], 403);
         }
 
-        // SINGLE DEVICE: Revoke any existing device for this owner
-        Device::where('owner_id', $owner->id)->delete();
+        // SINGLE DEVICE: Atomically revoke any existing device for this owner and bind the new one
+        $device = DB::transaction(function () use ($owner, $validated) {
+            Device::where('owner_id', $owner->id)->delete();
 
-        $device = Device::create([
-            'owner_id' => $owner->id,
-            'public_key' => $validated['public_key'],
-            'device_name' => $validated['device_name'],
-            'registered_at' => now(),
-        ]);
+            return Device::create([
+                'owner_id'      => $owner->id,
+                'public_key'    => $validated['public_key'],
+                'device_name'   => $validated['device_name'],
+                'registered_at' => now(),
+            ]);
+        });
 
         return response()->json([
             'device_id' => $device->id,
-            'message' => 'Device registered. Previous devices revoked.',
+            'message'   => 'Device registered. Previous devices revoked.',
         ], 201);
     }
 
@@ -356,17 +464,35 @@ class CibaController extends Controller
             ], 409);
         }
 
+        $now = Carbon::now();
+        if (!empty($cibaRequest->expires_at) && Carbon::parse($cibaRequest->expires_at)->lte($now)) {
+            DB::table('ciba_authorization_requests')
+                ->where('trace_id', $traceId)
+                ->where('status', 'pending')
+                ->update([
+                    'status'     => 'expired',
+                    'updated_at' => $now,
+                ]);
+            return response()->json(['error' => 'CIBA request has expired'], 410);
+        }
+
         $newStatus = $validated['decision'] === 'approve' ? 'approved' : 'denied';
 
-        // ── Update CIBA hold ──
-        DB::table('ciba_authorization_requests')
+        // ── Update CIBA hold atomically ──
+        $updated = DB::table('ciba_authorization_requests')
             ->where('trace_id', $traceId)
+            ->where('status', 'pending')
+            ->where('expires_at', '>', $now)
             ->update([
                 'status'       => $newStatus,
                 'responded_by' => 'admin-dashboard',
-                'responded_at' => Carbon::now(),
-                'updated_at'   => Carbon::now(),
+                'responded_at' => $now,
+                'updated_at'   => $now,
             ]);
+
+        if ($updated !== 1) {
+            return response()->json(['error' => 'CIBA request already resolved or expired'], 409);
+        }
 
         // ── Write to immutable action_ledger ──
         // action_ledger.trace_id is UUID; CIBA trace_id is varchar — generate a new UUID

@@ -5,7 +5,11 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-PHP="${PHP_BIN:-$(command -v php 2>/dev/null || echo "/Users/patrickmatthews/Library/Application Support/Herd/bin/php")}"
+PHP="${PHP_BIN:-$(command -v php 2>/dev/null || true)}"
+if [ -z "$PHP" ]; then
+  echo "✗ FATAL: php not found in PATH. Install PHP 8.3+ or set PHP_BIN=/path/to/php."
+  exit 1
+fi
 LOGS="$SCRIPT_DIR/logs"
 PIDS="$SCRIPT_DIR/.fleet_pids"
 
@@ -151,13 +155,12 @@ start_service() {
 # ─── 1. Sentry Gateway ───────────────────────────────────────────────────────
 echo "[1/10] Sentry Gateway (Go, :8080)"
 
-# Auto-detect the LAN IP for the QR payload's gw field.
-# The phone connects to this IP — NOT localhost.
-LAN_IP=$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || echo "localhost")
-export GATEWAY_PUBLIC_URL="http://${LAN_IP}:8080"
+# Default to loopback; set GATEWAY_PUBLIC_URL explicitly (ideally https://...) if
+# pairing a physical phone on a trusted LAN.
+export GATEWAY_PUBLIC_URL="${GATEWAY_PUBLIC_URL:-http://127.0.0.1:8080}"
 # Core API URL — Gateway uses this for portal session authentication and
 # QR code generation. Must point to wherever Laravel is running.
-export CICADA_CORE_API_URL="http://localhost:8000"
+export CICADA_CORE_API_URL="${CICADA_CORE_API_URL:-http://127.0.0.1:8000}"
 echo "  GATEWAY_PUBLIC_URL=${GATEWAY_PUBLIC_URL}"
 echo "  CICADA_CORE_API_URL=${CICADA_CORE_API_URL}"
 
@@ -167,8 +170,8 @@ echo "  Building latest binary..."
   exit 1
 }
 start_service "sentry" "SENTRY_PID" \
-  bash -c "cd '$SCRIPT_DIR/Sentry_Gateway' && CICADA_DEV_MODE=true CICADA_MOCK_MODE=true GATEWAY_PUBLIC_URL='$GATEWAY_PUBLIC_URL' CICADA_CORE_API_URL='$CICADA_CORE_API_URL' ./sentry >> '$LOGS/sentry.log' 2>&1"
-wait_for_http "http://localhost:8080/health" "Sentry Gateway :8080" 15
+  bash -c "cd '$SCRIPT_DIR/Sentry_Gateway' && CICADA_DEV_MODE='${CICADA_DEV_MODE:-false}' GATEWAY_PUBLIC_URL='$GATEWAY_PUBLIC_URL' CICADA_CORE_API_URL='$CICADA_CORE_API_URL' ./sentry >> '$LOGS/sentry.log' 2>&1"
+wait_for_http "http://127.0.0.1:8080/health" "Sentry Gateway :8080" 15
 
 # ─── 2. Core API ─────────────────────────────────────────────────────────────
 echo "[2/10] Core API (Laravel, :8000)"
@@ -241,14 +244,14 @@ start_service "gw_portal" "GW_PID" \
   bash -c "cd '$SCRIPT_DIR/Gateway_Portal' && npm start >> '$LOGS/gateway_portal.log' 2>&1"
 wait_for_http "http://localhost:3002" "Gateway Portal :3002" 60
 
-# ─── 9. APK Download Server (optional) ───────────────────────────────────────
-echo "[9/10] APK Download Server (Python, :3004)"
-if [ -d "$SCRIPT_DIR/Ciba_Flutter_App/apk_server" ]; then
+# ─── 9. APK Download Server (opt-in local loopback only) ─────────────────────
+echo "[9/10] APK Download Server (Python, 127.0.0.1:3004 — opt-in)"
+if [ "${CICADA_ENABLE_APK_SERVER:-false}" = "true" ] && [ -d "$SCRIPT_DIR/Ciba_Flutter_App/apk_server" ]; then
   start_service "apk_server" "APK_PID" \
-    bash -c "cd '$SCRIPT_DIR/Ciba_Flutter_App/apk_server' && python3 -m http.server 3004 --bind 0.0.0.0 >> '$LOGS/apk_server.log' 2>&1"
-  wait_for_http "http://localhost:3004" "APK Server :3004" 10
+    bash -c "cd '$SCRIPT_DIR/Ciba_Flutter_App/apk_server' && python3 -m http.server 3004 --bind 127.0.0.1 >> '$LOGS/apk_server.log' 2>&1"
+  wait_for_http "http://127.0.0.1:3004" "APK Server 127.0.0.1:3004" 10
 else
-  echo "  [skip] Ciba_Flutter_App/apk_server not present (build the APK to enable)"
+  echo "  [skip] Set CICADA_ENABLE_APK_SERVER=true (with Ciba_Flutter_App/apk_server present) to serve APKs on 127.0.0.1:3004"
 fi
 
 # ─── 10. Master Admin Panel ──────────────────────────────────────────────────
@@ -270,7 +273,7 @@ echo "  Shadow Sandbox    →  http://localhost:9090"
 echo "  Operator Dashboard→  http://localhost:3000"
 echo "  Developer Portal  →  http://localhost:3001"
 echo "  Gateway Portal    →  http://localhost:3002"
-echo "  APK Download      →  http://localhost:3004"
+echo "  APK Download      →  http://127.0.0.1:3004 (opt-in: CICADA_ENABLE_APK_SERVER=true)"
 echo "  Master Admin Panel→  http://localhost:3005"
 echo ""
 echo "  Logs              →  $LOGS/"

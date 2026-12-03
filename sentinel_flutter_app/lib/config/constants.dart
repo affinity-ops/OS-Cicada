@@ -13,12 +13,21 @@ class SentinelConstants {
   static const String keyEd25519Public = 'ed25519_public_key';
   static const String keyMldsaPrivate = 'mldsa_private_key';
   static const String keyMldsaPublic = 'mldsa_public_key';
+  static const String keyPinnedAdminPubKey = 'sentinel_pinned_admin_pk';
+  static const String keyPinnedAdminHost = 'sentinel_pinned_admin_host';
+
+  /// Optional compile-time pinned Master Admin Panel Ed25519 public key (base64).
+  static const String pinnedAdminPubKey = String.fromEnvironment(
+    'SENTINEL_PINNED_ADMIN_PK',
+    defaultValue: '',
+  );
+
+  // Domain separation prefixes (prevents raw-challenge signing oracle abuse)
+  static const String signingDomainPrefix = 'cicada-sentinel-auth-v1:';
+  static const String qrSigningDomainPrefix = 'cicada-sentinel-qr-v1:';
   
   // Timeouts
   static const Duration verifyTimeout = Duration(seconds: 10);
-  
-  // Default host fallback
-  static const String defaultHost = '192.168.0.35:3005';
   
   // QR URL scheme
   static const String qrScheme = 'cicada';

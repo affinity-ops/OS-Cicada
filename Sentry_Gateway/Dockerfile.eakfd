@@ -13,7 +13,7 @@
 # Build:  docker build -f Dockerfile.eakfd -t cicada/eakfd .
 # Run:    See docker-compose.yml (runtime: runsc)
 
-FROM golang:1.25-alpine AS builder
+FROM golang:1.26-alpine AS builder
 
 WORKDIR /build
 COPY go.mod go.sum ./
@@ -24,7 +24,7 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /eakfd ./cmd/eakfd
 
 # Install grpc_health_probe for container health checks
-RUN go install github.com/grpc-ecosystem/grpc-health-probe@latest
+RUN go install github.com/grpc-ecosystem/grpc-health-probe@v0.4.63
 
 # --- Runtime stage ---
 FROM alpine:3.20
@@ -36,11 +36,11 @@ RUN apk add --no-cache python3 bash nodejs
 COPY --from=builder /eakfd /usr/local/bin/eakfd
 COPY --from=builder /go/bin/grpc_health_probe /usr/local/bin/grpc_health_probe
 
-# Socket directory — shared with sentry-gateway via Docker volume
-RUN mkdir -p /var/run/cicada && chmod 0750 /var/run/cicada
-
-# Non-root execution
-RUN addgroup -S cicada && adduser -S eakfd -G cicada
+# Non-root execution (shared GID 10001 with sentry-gateway for UDS IPC)
+RUN addgroup -S -g 10001 cicada && adduser -D -S -u 10002 -G cicada eakfd \
+    && mkdir -p /var/run/cicada \
+    && chown eakfd:cicada /var/run/cicada \
+    && chmod 0750 /var/run/cicada
 USER eakfd
 
 ENTRYPOINT ["eakfd"]

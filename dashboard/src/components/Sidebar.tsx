@@ -192,8 +192,9 @@ export const Sidebar: React.FC = () => {
               )}
             </div>
             <button
-              onClick={() => {
-                document.cookie = 'operator_session=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT';
+              onClick={async () => {
+                // operator_session is HttpOnly — it can only be cleared server-side.
+                try { await fetch('/api/auth/logout', { method: 'POST' }); } catch { /* proceed to login */ }
                 window.location.href = '/login';
               }}
               title="Sign Out"

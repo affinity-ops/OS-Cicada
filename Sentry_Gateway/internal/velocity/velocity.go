@@ -161,7 +161,8 @@ func checkWithWeight(ctx context.Context, agentID, httpMethod string, weight int
 	count, err := queue.Client.IncrBy(ctx, currentKey, weight).Result()
 	if err != nil {
 		log.Printf("[VELOCITY] Redis INCRBY failed for agent %s: %v", agentID, err)
-		return Result{Exceeded: false, CurrentRate: 0, Threshold: staticThreshold, WindowSecs: WindowSeconds, CounterType: counterType, Mode: "static"}
+		failClosed := shouldFailClosedOnNilRedis()
+		return Result{Exceeded: failClosed, CurrentRate: 0, Threshold: staticThreshold, WindowSecs: WindowSeconds, CounterType: counterType, Mode: "static"}
 	}
 	queue.Client.Expire(ctx, currentKey, time.Duration(WindowSeconds)*time.Second)
 
@@ -230,7 +231,8 @@ func Check(ctx context.Context, agentID, httpMethod string) Result {
 	count, err := queue.Client.Incr(ctx, currentKey).Result()
 	if err != nil {
 		log.Printf("[VELOCITY] Redis INCR failed for agent %s: %v", agentID, err)
-		return Result{Exceeded: false, CurrentRate: 0, Threshold: staticThreshold, WindowSecs: WindowSeconds, CounterType: counterType, Mode: "static"}
+		failClosed := shouldFailClosedOnNilRedis()
+		return Result{Exceeded: failClosed, CurrentRate: 0, Threshold: staticThreshold, WindowSecs: WindowSeconds, CounterType: counterType, Mode: "static"}
 	}
 	// Sliding window: always refresh the TTL so the window expires from the
 	// last call, not the first. This prevents burst-at-boundary attacks where
@@ -373,11 +375,12 @@ func getHistoricalBaseline(ctx context.Context, agentID, counterType string) (ba
 		return baselineStats{count: 0}, nil
 	}
 
-	// Extract the float count values stored as member strings.
+	// Extract the float count values stored as collision-free "<ts>:<count>"
+	// (or legacy "<count>") member strings (M-10).
 	values := make([]float64, 0, len(entries))
 	for _, e := range entries {
 		if v, ok := e.Member.(string); ok {
-			if f, err := strconv.ParseFloat(v, 64); err == nil {
+			if f, ok := parseZSetCount(v); ok {
 				values = append(values, f)
 			}
 		}
@@ -406,11 +409,25 @@ func getHistoricalBaseline(ctx context.Context, agentID, counterType string) (ba
 	return baselineStats{mean: mean, stddev: stddev, count: len(values)}, nil
 }
 
-// redisZValue constructs a redis.Z value for the history sorted set.
-// Member is the string representation of the count so it can be parsed back
-// as a float64 when computing the baseline statistics.
+// redisZValue constructs a collision-free redis.Z value for the history sorted
+// set by prefixing the count with the bucket timestamp ("<ts>:<count>") so two
+// different minute buckets with identical counts never collide in Redis ZSET (M-10).
 func redisZValue(score float64, count int64) redis.Z {
-	return redis.Z{Score: score, Member: fmt.Sprintf("%d", count)}
+	return redis.Z{Score: score, Member: fmt.Sprintf("%d:%d", int64(score), count)}
+}
+
+// parseZSetCount parses either the collision-free "<ts>:<count>" format or
+// legacy bare "<count>" members back to a float64 count.
+func parseZSetCount(member string) (float64, bool) {
+	raw := member
+	if idx := strings.LastIndexByte(member, ':'); idx >= 0 {
+		raw = member[idx+1:]
+	}
+	f, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return 0, false
+	}
+	return f, true
 }
 
 // ────────────────────────────────────────────────────────────────────────────

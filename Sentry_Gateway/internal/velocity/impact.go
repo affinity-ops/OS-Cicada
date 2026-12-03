@@ -21,6 +21,7 @@ package velocity
 
 import (
 	"encoding/json"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -77,8 +78,8 @@ func ComputeImpact(targetURL, body, httpMethod string) ImpactWeight {
 		return ImpactWeight{Multiplier: 1, Reason: "read method — not impact-weighted", Indicator: "none"}
 	}
 
-	// ── Layer 1: Bulk URL path detection ──────────────────────────────────
-	urlLower := strings.ToLower(targetURL)
+	// ── Layer 1: Bulk URL path detection (with iterative percent-decoding) ──
+	urlLower := normalizeImpactURL(targetURL)
 	for _, seg := range bulkPathSegments {
 		if strings.Contains(urlLower, seg) {
 			mult := bulkMultiplier()
@@ -90,18 +91,16 @@ func ComputeImpact(targetURL, body, httpMethod string) ImpactWeight {
 		}
 	}
 
-	// ── Layer 2: Array payload detection ──────────────────────────────────
-	// Only inspect body if it's non-empty and starts with '[' (JSON array).
-	// This avoids parsing large single-object payloads unnecessarily.
+	// ── Layer 2: Array payload detection (top-level AND object-wrapped) ───
 	trimmed := strings.TrimSpace(body)
-	if len(trimmed) > 0 && trimmed[0] == '[' {
+	if len(trimmed) > 0 && (trimmed[0] == '[' || trimmed[0] == '{') {
 		arrayLen := countJSONArrayElements(trimmed)
 		threshold := arrayThreshold()
 		if arrayLen > threshold {
 			mult := arrayMultiplier()
 			return ImpactWeight{
 				Multiplier: mult,
-				Reason:     "payload is JSON array with " + strconv.Itoa(arrayLen) + " elements (threshold: " + strconv.Itoa(threshold) + ")",
+				Reason:     "payload contains JSON array with " + strconv.Itoa(arrayLen) + " elements (threshold: " + strconv.Itoa(threshold) + ")",
 				Indicator:  "array_payload",
 			}
 		}
@@ -111,17 +110,88 @@ func ComputeImpact(targetURL, body, httpMethod string) ImpactWeight {
 	return ImpactWeight{Multiplier: 1, Reason: "no bulk indicators detected", Indicator: "none"}
 }
 
-// countJSONArrayElements does a fast, allocation-light count of top-level
-// elements in a JSON array. It unmarshals into []json.RawMessage to avoid
-// parsing each element's contents.
-//
-// Returns 0 if the body is not a valid JSON array.
+// normalizeImpactURL iteratively percent-decodes (up to 4 passes) and
+// normalizes backslashes so encoded bulk paths (e.g. /%62ulk, /%2562ulk,
+// /%2fbulk) cannot evade bulk URL detection (H-08).
+func normalizeImpactURL(rawURL string) string {
+	s := rawURL
+	for i := 0; i < 4; i++ {
+		decoded, err := url.PathUnescape(s)
+		if err != nil || decoded == s {
+			break
+		}
+		s = decoded
+	}
+	s = strings.ReplaceAll(s, "\\", "/")
+	return strings.ToLower(s)
+}
+
+// countJSONArrayElements structurally walks a JSON payload (top-level array
+// OR object-wrapped arrays such as {"ids":[...]} and duplicate keys) and
+// returns the maximum array length found (H-08).
 func countJSONArrayElements(body string) int {
-	var arr []json.RawMessage
-	if err := json.Unmarshal([]byte(body), &arr); err != nil {
+	trimmed := strings.TrimSpace(body)
+	if len(trimmed) == 0 || (trimmed[0] != '[' && trimmed[0] != '{') {
 		return 0
 	}
-	return len(arr)
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+
+	maxLen := 0
+	var walk func(tok json.Token, depth int) error
+	walk = func(tok json.Token, depth int) error {
+		if depth > 64 {
+			return nil
+		}
+		delim, isDelim := tok.(json.Delim)
+		if !isDelim {
+			return nil
+		}
+		switch delim {
+		case '[':
+			count := 0
+			for dec.More() {
+				count++
+				elemTok, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				if err := walk(elemTok, depth+1); err != nil {
+					return err
+				}
+			}
+			if count > maxLen {
+				maxLen = count
+			}
+			_, err := dec.Token()
+			return err
+		case '{':
+			for dec.More() {
+				if _, err := dec.Token(); err != nil {
+					return err
+				}
+				vTok, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				if err := walk(vTok, depth+1); err != nil {
+					return err
+				}
+			}
+			_, err := dec.Token()
+			return err
+		}
+		return nil
+	}
+
+	firstTok, err := dec.Token()
+	if err != nil {
+		return 0
+	}
+	if err := walk(firstTok, 0); err != nil {
+		return 0
+	}
+	return maxLen
 }
 
 // ── Configurable thresholds ───────────────────────────────────────────────────

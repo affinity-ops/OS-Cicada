@@ -25,8 +25,9 @@ class GatewayController extends Controller
      * Upserts the gateway_instances record, recomputes status, and returns
      * any pending operator directives that the gateway should act on.
      *
-     * Authentication: X-Gateway-ID header identifies the installation.
-     * No operator auth required — this endpoint is gateway-to-platform only.
+     * Authentication: Protected by `gateway.auth` middleware requiring a valid
+     * `X-Gateway-Secret` header matching `GATEWAY_INTERNAL_KEY`.
+     * `X-Gateway-ID` identifies the installation.
      */
     public function heartbeat(Request $request): \Illuminate\Http\JsonResponse
     {

@@ -9,31 +9,54 @@
 // Android: JNI bridge to liboqs_jni.so (NDK-compiled)
 // iOS:     C bridge to liboqs.a (OqsBridge.c)
 //
-// When the native library is not available (development/emulator),
-// methods return clearly-marked stubs so the Gateway can differentiate.
+// When the native library is not available, signing fails closed by throwing
+// [MlDsaUnavailableException] (a [StateError] subclass) rather than emitting
+// stub signatures.
 //
 // Security invariants:
 //   1. Private keys NEVER leave flutter_secure_storage after generation.
 //   2. Private keys are NEVER logged, printed, or transmitted.
 //   3. Key generation happens BEFORE any network call (called during pairing).
 //   4. The Gateway verifies ML-DSA-65 signatures via CIRCL (pkg/pqc/mldsa.go).
+//   5. Never emit stub signatures in production/release builds (fail closed).
 
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import '../storage/secure_storage.dart';
 
+/// Thrown when ML-DSA-65 native cryptographic operations cannot be completed.
+///
+/// Extends [StateError] so callers catching either [MlDsaUnavailableException]
+/// or [StateError] handle PQC unavailability fail-closed.
+class MlDsaUnavailableException extends StateError {
+  MlDsaUnavailableException(super.message);
+}
+
 class MlDsaService {
-  static const _channel = MethodChannel('com.cicada.aegis/post_quantum');
+  static const _defaultChannel = MethodChannel('com.cicada.aegis/post_quantum');
+
+  final MethodChannel _channel;
+
+  /// Explicit test-only opt-in to allow empty-string fallback when native
+  /// liboqs is unavailable. Ignored in release builds ([kReleaseMode]).
+  final bool _allowTestFallback;
 
   /// Whether liboqs is available on this device.
-  /// Set to false after the first PlatformException with 'PQ_NOT_AVAILABLE'
-  /// or a MissingPluginException (no native handler registered).
-  bool _nativeAvailable = true;
+  /// Defaults to false (fail-closed) until [init] confirms native support.
+  bool _nativeAvailable = false;
 
   /// In-memory copies of the key pair (loaded from secure storage).
   Uint8List? _secretKey;
   Uint8List? _publicKey;
+
+  MlDsaService({
+    MethodChannel? channel,
+    @visibleForTesting bool allowTestFallback = false,
+  })  : _channel = channel ?? _defaultChannel,
+        _allowTestFallback = allowTestFallback;
+
+  bool get _canUseTestFallback => !kReleaseMode && _allowTestFallback;
 
   // ─────────────────────────────────────────────────────────────────────────
   // Initialisation
@@ -42,24 +65,19 @@ class MlDsaService {
   /// Probe whether the native liboqs bridge is available.
   ///
   /// Called once during app startup (app.dart _initializeFromStorage).
-  /// If the native side isn't compiled in, this sets [_nativeAvailable]
-  /// to false and all subsequent operations degrade gracefully.
+  /// Defaults to false on any missing plugin or platform error.
   Future<void> init() async {
     try {
-      // Attempt a lightweight probe call. If the native handler exists
-      // and liboqs is linked, this succeeds. If not, it throws.
       debugPrint('[PQ] init() — probing isAvailable...');
       final result = await _channel.invokeMethod<bool>('isAvailable');
-      _nativeAvailable = result ?? false;
+      _nativeAvailable = result == true;
       debugPrint('[PQ] init() — isAvailable returned: $result → _nativeAvailable=$_nativeAvailable');
     } on MissingPluginException {
       _nativeAvailable = false;
       debugPrint('[PQ] init() — MissingPluginException → _nativeAvailable=false');
     } on PlatformException catch (e) {
+      _nativeAvailable = false;
       debugPrint('[PQ] init() — PlatformException: ${e.code} ${e.message}');
-      if (e.code == 'PQ_NOT_AVAILABLE') {
-        _nativeAvailable = false;
-      }
     } catch (e) {
       debugPrint('[PQ] init() — unexpected error: $e');
       _nativeAvailable = false;
@@ -73,48 +91,63 @@ class MlDsaService {
   /// Generate an ML-DSA-65 key pair via the native bridge and persist
   /// both keys to hardware-backed secure storage.
   ///
-  /// Called during device pairing (pairing_bloc.dart) alongside Ed25519
-  /// and X25519 key generation. If liboqs is not available, this is a
-  /// no-op — the pairing handshake sends an empty ml_dsa65_pub and the
-  /// Gateway accepts it (PQC enforcement is opt-in via CICADA_ENFORCE_PQC).
+  /// Throws [MlDsaUnavailableException] if native liboqs is unavailable
+  /// (unless explicit non-release test fallback is injected).
   Future<void> generateAndStore(SecureStorage storage) async {
     debugPrint('[PQ] generateAndStore() — _nativeAvailable=$_nativeAvailable');
     if (!_nativeAvailable) {
-      debugPrint('[PQ] generateAndStore() — SKIPPED (native not available)');
-      return;
+      if (_canUseTestFallback) {
+        debugPrint('[PQ] generateAndStore() — SKIPPED (test fallback enabled)');
+        return;
+      }
+      throw MlDsaUnavailableException(
+        'ML-DSA-65 key generation failed: native liboqs bridge is unavailable.',
+      );
     }
     try {
       debugPrint('[PQ] generateAndStore() — calling generateMlDsa65KeyPair...');
       final result = await _channel.invokeMethod<Map>('generateMlDsa65KeyPair');
       debugPrint('[PQ] generateAndStore() — result: ${result != null ? "got keys" : "NULL"}');
-      if (result != null) {
-        _publicKey = result['public_key'] as Uint8List;
-        _secretKey = result['secret_key'] as Uint8List;
-        debugPrint('[PQ] generateAndStore() — pubKey=${_publicKey!.length} bytes, secKey=${_secretKey!.length} bytes');
-
-        // Persist to hardware-backed secure storage (hex-encoded).
-        await storage.write(
-          'aegis_ml_dsa65_secret',
-          _bytesToHex(_secretKey!.toList()),
+      if (result == null ||
+          result['public_key'] is! Uint8List ||
+          result['secret_key'] is! Uint8List) {
+        throw MlDsaUnavailableException(
+          'ML-DSA-65 key generation returned invalid or null key material.',
         );
-        await storage.write(
-          'aegis_ml_dsa65_public',
-          _bytesToHex(_publicKey!.toList()),
-        );
-        debugPrint('[PQ] generateAndStore() — ✅ ML-DSA-65 keys generated and stored');
-      } else {
-        debugPrint('[PQ] generateAndStore() — ❌ generateMlDsa65KeyPair returned null');
       }
+
+      _publicKey = result['public_key'] as Uint8List;
+      _secretKey = result['secret_key'] as Uint8List;
+      debugPrint('[PQ] generateAndStore() — pubKey=${_publicKey!.length} bytes, secKey=${_secretKey!.length} bytes');
+
+      // Persist to hardware-backed secure storage (hex-encoded).
+      await storage.write(
+        'aegis_ml_dsa65_secret',
+        _bytesToHex(_secretKey!.toList()),
+      );
+      await storage.write(
+        'aegis_ml_dsa65_public',
+        _bytesToHex(_publicKey!.toList()),
+      );
+      debugPrint('[PQ] generateAndStore() — ✅ ML-DSA-65 keys generated and stored');
+    } on MlDsaUnavailableException {
+      rethrow;
     } on PlatformException catch (e) {
       debugPrint('[PQ] generateAndStore() — PlatformException: ${e.code} ${e.message}');
       if (e.code == 'PQ_NOT_AVAILABLE') {
         _nativeAvailable = false;
       }
+      if (_canUseTestFallback) return;
+      throw MlDsaUnavailableException(
+        'ML-DSA-65 key generation failed (${e.code}): ${e.message}',
+      );
     } on MissingPluginException {
       debugPrint('[PQ] generateAndStore() — MissingPluginException');
       _nativeAvailable = false;
-    } catch (e) {
-      debugPrint('[PQ] generateAndStore() — unexpected error: $e');
+      if (_canUseTestFallback) return;
+      throw MlDsaUnavailableException(
+        'ML-DSA-65 key generation failed: native platform channel missing.',
+      );
     }
   }
 
@@ -124,7 +157,7 @@ class MlDsaService {
   Future<bool> loadFromStorage(SecureStorage storage) async {
     final secHex = await storage.read('aegis_ml_dsa65_secret');
     final pubHex = await storage.read('aegis_ml_dsa65_public');
-    if (secHex != null && pubHex != null) {
+    if (secHex != null && pubHex != null && secHex.isNotEmpty && pubHex.isNotEmpty) {
       _secretKey = Uint8List.fromList(_hexToBytes(secHex));
       _publicKey = Uint8List.fromList(_hexToBytes(pubHex));
       return true;
@@ -143,8 +176,6 @@ class MlDsaService {
   /// pairing handshake and stored in mobile_devices.ml_dsa65_pub.
   String getPublicKeyBase64() {
     if (_publicKey == null) return '';
-    // Standard Base64 encoding — matches the Gateway's
-    // base64.StdEncoding.DecodeString() expectation.
     return base64Encode(_publicKey!);
   }
 
@@ -157,14 +188,22 @@ class MlDsaService {
   /// Uses the native platform channel (liboqs JNI on Android, liboqs C bridge
   /// on iOS) to produce a real FIPS 204 ML-DSA-65 signature.
   ///
-  /// If the native library is not available (emulator, development), returns
-  /// 'STUB_ML_DSA65_SIGNATURE' so the Gateway can differentiate.
-  ///
-  /// The signing payload is the same as Ed25519:
-  ///   hold_ref|decision|decision_nonce|gateway_timestamp|hold_payload_hash
+  /// Fails closed by throwing [MlDsaUnavailableException] if native liboqs is
+  /// unavailable, no secret key is loaded, or signing fails. Never emits stub
+  /// signatures.
   Future<String> sign(String payload) async {
-    if (!_nativeAvailable) return 'STUB_ML_DSA65_SIGNATURE';
-    if (_secretKey == null) return '';
+    if (!_nativeAvailable) {
+      if (_canUseTestFallback) return '';
+      throw MlDsaUnavailableException(
+        'ML-DSA-65 signing failed: native liboqs bridge is unavailable.',
+      );
+    }
+    if (_secretKey == null) {
+      if (_canUseTestFallback) return '';
+      throw MlDsaUnavailableException(
+        'ML-DSA-65 signing failed: no ML-DSA-65 secret key loaded.',
+      );
+    }
 
     try {
       final messageBytes = Uint8List.fromList(utf8.encode(payload));
@@ -172,18 +211,26 @@ class MlDsaService {
         'message': messageBytes,
         'secret_key': _secretKey!,
       });
-      if (result != null) {
-        // Standard Base64 encoding — matches the Gateway's
-        // base64.StdEncoding.DecodeString() in pqc.VerifyMLDSA65().
-        // The previous implementation used Uri.encodeComponent(String.fromCharCodes())
-        // which produced corrupt output for binary data > 127.
-        return base64Encode(result);
+      if (result == null || result.isEmpty) {
+        throw MlDsaUnavailableException(
+          'ML-DSA-65 native signing returned an empty signature.',
+        );
       }
-      return 'STUB_ML_DSA65_SIGNATURE';
-    } on PlatformException catch (_) {
-      return 'STUB_ML_DSA65_SIGNATURE';
+      return base64Encode(result);
+    } on MlDsaUnavailableException {
+      rethrow;
+    } on PlatformException catch (e) {
+      if (e.code == 'PQ_NOT_AVAILABLE') {
+        _nativeAvailable = false;
+      }
+      throw MlDsaUnavailableException(
+        'ML-DSA-65 native signing error (${e.code}): ${e.message}',
+      );
     } on MissingPluginException {
-      return 'STUB_ML_DSA65_SIGNATURE';
+      _nativeAvailable = false;
+      throw MlDsaUnavailableException(
+        'ML-DSA-65 signing failed: native platform channel missing.',
+      );
     }
   }
 

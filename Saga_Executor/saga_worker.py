@@ -17,7 +17,15 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - [%(name)s] %(messa
 # Load from environment — no hardcoded secrets
 WEBHOOK_SECRET = os.environ.get("CICADA_WEBHOOK_SECRET", "").encode()
 if not WEBHOOK_SECRET:
-    logger.error("CICADA_WEBHOOK_SECRET is not set! Webhook signatures will fail.")
+    logger.error(
+        "CICADA_WEBHOOK_SECRET is not set! Saga rollbacks will be REFUSED "
+        "(fail closed): jobs are routed to the DLQ instead of being signed with an empty key."
+    )
+
+# Explicit outbound HTTP timeouts (connect, read) in seconds — never wait forever.
+HTTP_CONNECT_TIMEOUT = float(os.environ.get("CICADA_SAGA_HTTP_CONNECT_TIMEOUT", "5"))
+HTTP_READ_TIMEOUT = float(os.environ.get("CICADA_SAGA_HTTP_READ_TIMEOUT", "15"))
+HTTP_TIMEOUT = (HTTP_CONNECT_TIMEOUT, HTTP_READ_TIMEOUT)
 
 MAX_RETRIES = int(os.environ.get("CICADA_SAGA_MAX_RETRIES", "5"))
 DLQ_NAME = "cicada_saga_dlq"
@@ -33,8 +41,10 @@ class SagaWorker:
         redis_url = os.environ.get("CICADA_REDIS_URL", "redis://localhost:6379")
         self.redis = redis.from_url(redis_url)
         self.session = requests.Session()
-        self.session.timeout = 15
-        self.session.max_redirects = 0  # Prevent redirect-based SSRF
+        # NOTE: requests.Session has NO `timeout` attribute — a timeout must be
+        # passed on every request call (see _execute_webhook). Redirects are
+        # disabled per-request (allow_redirects=False) to prevent redirect SSRF.
+        self.session.max_redirects = 0
         self.idempotency_set = "cicada_saga_idempotency"
 
     def listen(self):
@@ -63,6 +73,12 @@ class SagaWorker:
         failed_action = job.get("failed_action", "")
 
         logger.info(f"Processing saga rollback: {rollback_id} (trace: {trace_id})")
+
+        # FAIL CLOSED: never sign or dispatch a webhook with an empty HMAC secret.
+        if not WEBHOOK_SECRET:
+            logger.error(f"Saga {rollback_id}: CICADA_WEBHOOK_SECRET is empty — refusing to dispatch")
+            self._send_to_dlq(job, "webhook_secret_not_configured")
+            return
 
         # Idempotency check — prevent duplicate processing
         if self.redis.sismember(self.idempotency_set, rollback_id):
@@ -94,6 +110,11 @@ class SagaWorker:
 
     def _execute_webhook(self, url: str, trace_id: str, action: str, rollback_id: str) -> bool:
         """Execute a real HTTP POST to the revert endpoint with HMAC signature."""
+        if not WEBHOOK_SECRET:
+            # Defence in depth: refuse to sign with an empty key even if called directly.
+            logger.error("Refusing to sign webhook: CICADA_WEBHOOK_SECRET is empty")
+            return False
+
         nonce = str(uuid.uuid4())
         timestamp = str(int(time.time()))
 
@@ -117,7 +138,13 @@ class SagaWorker:
         }
 
         try:
-            resp = self.session.post(url, data=payload, headers=headers)
+            resp = self.session.post(
+                url,
+                data=payload,
+                headers=headers,
+                timeout=HTTP_TIMEOUT,
+                allow_redirects=False,
+            )
             if 200 <= resp.status_code < 300:
                 return True
             else:

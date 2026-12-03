@@ -90,7 +90,18 @@ type SessionClaims struct {
 	// even when the agent presents a short-lived session token.
 	DataResidencyRegion string `json:"data_residency_region,omitempty"`
 
+	// Confirmation holds the optional RFC 9449 DPoP key thumbprint (`cnf.jkt`).
+	Confirmation *auth.ConfirmationClaim `json:"cnf,omitempty"`
+
 	jwt.RegisteredClaims
+}
+
+// DPoPJKT returns the bound RFC 7638 JWK thumbprint if this session is DPoP-bound.
+func (c *SessionClaims) DPoPJKT() string {
+	if c == nil || c.Confirmation == nil {
+		return ""
+	}
+	return c.Confirmation.JKT
 }
 
 // Issue mints a new JIT session token for a verified agent.
@@ -98,12 +109,23 @@ type SessionClaims struct {
 // The session TTL is read fresh from the environment on every call so operators
 // can change CICADA_SESSION_TTL_SECONDS without restarting the gateway.
 func Issue(agentID, tenantID string, scopes []string, hitlRequired bool, hitlWebhookURL string, userCtx *auth.UserContext, region string) (string, error) {
+	return IssueWithDPoP(agentID, tenantID, scopes, hitlRequired, hitlWebhookURL, userCtx, region, "")
+}
+
+// IssueWithDPoP mints a JIT session token optionally sender-constrained to a
+// verified RFC 9449 DPoP JWK thumbprint (`cnf.jkt`).
+func IssueWithDPoP(agentID, tenantID string, scopes []string, hitlRequired bool, hitlWebhookURL string, userCtx *auth.UserContext, region, dpopJKT string) (string, error) {
 	if auth.GlobalSentryPrivateKey == nil {
 		return "", fmt.Errorf("FATAL: Ed25519 private key not loaded — gateway cannot issue tokens")
 	}
 
 	ttl := SessionTTL()
 	now := time.Now()
+
+	var cnf *auth.ConfirmationClaim
+	if dpopJKT != "" {
+		cnf = &auth.ConfirmationClaim{JKT: dpopJKT}
+	}
 
 	claims := SessionClaims{
 		Type:                "session",
@@ -114,6 +136,7 @@ func Issue(agentID, tenantID string, scopes []string, hitlRequired bool, hitlWeb
 		HITLWebhookURL:      hitlWebhookURL,
 		UserContext:         userCtx,
 		DataResidencyRegion: region,
+		Confirmation:        cnf,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    "cicada-gateway-session",
 			IssuedAt:  jwt.NewNumericDate(now),

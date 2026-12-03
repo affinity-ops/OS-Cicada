@@ -5,10 +5,15 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -20,8 +25,8 @@ func TestNodeRegistration(t *testing.T) {
 		NodeID:      "sentry-acme-01",
 		TenantID:    "tenant-acme",
 		Endpoint:    "https://sentry.acme.internal:8080",
-		Ed25519Pub:  "dGVzdC1lZDI1NTE5LXB1YmxpYy1rZXk=",
-		MlDsa65Pub:  "dGVzdC1tbC1kc2E2NS1wdWJsaWMta2V5",
+		Ed25519Pub:  base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32)),
+		MlDsa65Pub:  base64.StdEncoding.EncodeToString(make([]byte, 1952)),
 		LicenseTier: "professional",
 		Version:     "1.0.0",
 		MeshEnabled: true,
@@ -322,5 +327,232 @@ func TestRingBufferEviction(t *testing.T) {
 
 	if buf.Count() != 3 {
 		t.Errorf("Ring buffer should cap at 3, got %d", buf.Count())
+	}
+}
+
+
+// ─── H-15: authentication & input validation ───────────────────────────────
+
+func newAuthServer(key string, dev bool) *Server {
+	srv := NewServer()
+	srv.internalKey = key
+	srv.devMode = dev
+	srv.allowInsecureEndpoints = dev
+	return srv
+}
+
+func validRegisterBody(nodeID string, pub string) []byte {
+	b, _ := json.Marshal(RegisterRequest{
+		NodeID:      nodeID,
+		TenantID:    "tenant-1",
+		Endpoint:    "https://" + nodeID + ".example.com:8080",
+		Ed25519Pub:  pub,
+		LicenseTier: "professional",
+		Version:     "1.0.0",
+		MeshEnabled: true,
+	})
+	return b
+}
+
+func doMux(mux http.Handler, method, path string, body []byte, hdr map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, bytes.NewReader(body))
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+	return rr
+}
+
+func b64Pub(pub ed25519.PublicKey) string { return base64.StdEncoding.EncodeToString(pub) }
+
+func TestAuthRequiredOnAllMeshEndpoints(t *testing.T) {
+	srv := newAuthServer("mesh-secret", false)
+	mux := srv.routes()
+
+	cases := []struct{ method, path string }{
+		{"POST", "/v1/mesh/register"},
+		{"POST", "/v1/mesh/heartbeat"},
+		{"GET", "/v1/mesh/peers"},
+		{"POST", "/v1/mesh/intel"},
+		{"GET", "/v1/mesh/intel/feed?since=0"},
+	}
+	for _, c := range cases {
+		if rr := doMux(mux, c.method, c.path, []byte("{}"), nil); rr.Code != http.StatusUnauthorized {
+			t.Errorf("%s %s without secret: expected 401, got %d", c.method, c.path, rr.Code)
+		}
+		if rr := doMux(mux, c.method, c.path, []byte("{}"), map[string]string{"X-Gateway-Secret": "wrong"}); rr.Code != http.StatusUnauthorized {
+			t.Errorf("%s %s wrong secret: expected 401, got %d", c.method, c.path, rr.Code)
+		}
+	}
+
+	if rr := doMux(mux, "GET", "/v1/mesh/health", nil, nil); rr.Code != http.StatusOK {
+		t.Errorf("health should remain open, got %d", rr.Code)
+	}
+}
+
+func TestAuthFailsClosedWithoutKeyOutsideDevMode(t *testing.T) {
+	mux := newAuthServer("", false).routes()
+	rr := doMux(mux, "POST", "/v1/mesh/register", validRegisterBody("n1", b64Pub(make([]byte, 32))), nil)
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 fail-closed, got %d", rr.Code)
+	}
+	// An arbitrary header must not unlock it either.
+	rr = doMux(mux, "GET", "/v1/mesh/peers", nil, map[string]string{"X-Gateway-Secret": ""})
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 fail-closed, got %d", rr.Code)
+	}
+}
+
+func TestDevModeAllowsWithoutKey(t *testing.T) {
+	mux := newAuthServer("", true).routes()
+	rr := doMux(mux, "POST", "/v1/mesh/register", validRegisterBody("n1", b64Pub(make([]byte, 32))), nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("explicit dev mode should allow, got %d: %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestRegisterWithSecretAndIdentityPinning(t *testing.T) {
+	srv := newAuthServer("mesh-secret", false)
+	mux := srv.routes()
+	hdr := map[string]string{"X-Gateway-Secret": "mesh-secret"}
+
+	pubA, _, _ := ed25519.GenerateKey(rand.Reader)
+	pubB, _, _ := ed25519.GenerateKey(rand.Reader)
+
+	if rr := doMux(mux, "POST", "/v1/mesh/register", validRegisterBody("node-x", b64Pub(pubA)), hdr); rr.Code != http.StatusOK {
+		t.Fatalf("register: expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	// Same key may refresh.
+	if rr := doMux(mux, "POST", "/v1/mesh/register", validRegisterBody("node-x", b64Pub(pubA)), hdr); rr.Code != http.StatusOK {
+		t.Fatalf("re-register same key: expected 200, got %d", rr.Code)
+	}
+	// A different key for the same node_id is an identity hijack.
+	if rr := doMux(mux, "POST", "/v1/mesh/register", validRegisterBody("node-x", b64Pub(pubB)), hdr); rr.Code != http.StatusConflict {
+		t.Fatalf("hijack: expected 409, got %d", rr.Code)
+	}
+}
+
+func TestRegisterInputValidation(t *testing.T) {
+	srv := newAuthServer("k", false)
+	mux := srv.routes()
+	hdr := map[string]string{"X-Gateway-Secret": "k"}
+	goodPub := b64Pub(make([]byte, 32))
+
+	bad := []RegisterRequest{
+		{NodeID: "bad node!", TenantID: "t", Ed25519Pub: goodPub},
+		{NodeID: "n", TenantID: "t", Ed25519Pub: "not-base64!!"},
+		{NodeID: "n", TenantID: "t", Ed25519Pub: base64.StdEncoding.EncodeToString([]byte("short"))},
+		{NodeID: "n", TenantID: "t", Ed25519Pub: goodPub, MlDsa65Pub: base64.StdEncoding.EncodeToString([]byte("stub"))},
+		{NodeID: "n", TenantID: "t", Ed25519Pub: goodPub, LicenseTier: "godmode"},
+		{NodeID: "n", TenantID: "t", Ed25519Pub: goodPub, Endpoint: "http://insecure.example.com"},
+		{NodeID: "n", TenantID: "t", Ed25519Pub: goodPub, Endpoint: "javascript:alert(1)"},
+	}
+	for i, req := range bad {
+		b, _ := json.Marshal(req)
+		if rr := doMux(mux, "POST", "/v1/mesh/register", b, hdr); rr.Code != http.StatusBadRequest {
+			t.Errorf("case %d: expected 400, got %d (%s)", i, rr.Code, rr.Body.String())
+		}
+	}
+	if srv.registry.Count() != 0 {
+		t.Errorf("no invalid node should have been registered, got %d", srv.registry.Count())
+	}
+}
+
+func TestIntelValidationAndSingleSignalBody(t *testing.T) {
+	srv := newAuthServer("k", false)
+	mux := srv.routes()
+	hdr := map[string]string{"X-Gateway-Secret": "k"}
+
+	good := ThreatSignal{
+		SignalID: "s1", Category: "prompt_injection", Fingerprint: strings.Repeat("a", 64),
+		Severity: "high", Timestamp: time.Now().UnixNano(), TTL: int64(time.Hour),
+	}
+	// Single (non-array) signal must be accepted (previously the body was consumed twice).
+	b, _ := json.Marshal(good)
+	if rr := doMux(mux, "POST", "/v1/mesh/intel", b, hdr); rr.Code != http.StatusOK {
+		t.Fatalf("single signal: expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	invalid := []ThreatSignal{
+		{Category: "x", Fingerprint: "short", Severity: "high", Timestamp: 1},
+		{Category: "x", Fingerprint: strings.Repeat("b", 64), Severity: "apocalyptic", Timestamp: 1},
+		{Category: "<script>", Fingerprint: strings.Repeat("b", 64), Severity: "high", Timestamp: 1},
+		{Category: "x", Fingerprint: strings.Repeat("b", 64), Severity: "high", Timestamp: 0},
+		{Category: "x", Fingerprint: strings.Repeat("b", 64), Severity: "high", Timestamp: 1, TTL: int64(30 * 24 * time.Hour)},
+	}
+	for i, sig := range invalid {
+		b, _ := json.Marshal([]ThreatSignal{sig})
+		if rr := doMux(mux, "POST", "/v1/mesh/intel", b, hdr); rr.Code != http.StatusBadRequest {
+			t.Errorf("invalid signal %d: expected 400, got %d", i, rr.Code)
+		}
+	}
+	if srv.intel.Count() != 1 {
+		t.Errorf("only the valid signal should be buffered, got %d", srv.intel.Count())
+	}
+
+	if rr := doMux(mux, "GET", "/v1/mesh/intel/feed?since=abc", nil, hdr); rr.Code != http.StatusBadRequest {
+		t.Errorf("bad since: expected 400, got %d", rr.Code)
+	}
+}
+
+func TestPeerSignatureAuth(t *testing.T) {
+	srv := newAuthServer("mesh-secret", false)
+	mux := srv.routes()
+
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	srv.registry.Register(&MeshNode{NodeID: "peer-1", TenantID: "t", Ed25519Pub: b64Pub(pub), MeshEnabled: true})
+
+	sign := func(method, path string, body []byte, ts int64) map[string]string {
+		tsStr := strconv.FormatInt(ts, 10)
+		sig := ed25519.Sign(priv, peerSignatureMessage(method, path, tsStr, body))
+		return map[string]string{
+			"X-Gateway-ID":     "peer-1",
+			"X-Mesh-Timestamp": tsStr,
+			"X-Mesh-Signature": base64.StdEncoding.EncodeToString(sig),
+		}
+	}
+
+	body := []byte(`[]`)
+	// Valid signature on a read endpoint
+	if rr := doMux(mux, "GET", "/v1/mesh/peers", nil, sign("GET", "/v1/mesh/peers", nil, time.Now().Unix())); rr.Code != http.StatusOK {
+		t.Fatalf("valid peer signature: expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	// Stale timestamp
+	if rr := doMux(mux, "GET", "/v1/mesh/peers", nil, sign("GET", "/v1/mesh/peers", nil, time.Now().Add(-10*time.Minute).Unix())); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("stale signature: expected 401, got %d", rr.Code)
+	}
+	// Signature for a different path must not verify
+	if rr := doMux(mux, "GET", "/v1/mesh/intel/feed", nil, sign("GET", "/v1/mesh/peers", nil, time.Now().Unix())); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("path-confused signature: expected 401, got %d", rr.Code)
+	}
+	// Tampered body
+	h := sign("POST", "/v1/mesh/intel", body, time.Now().Unix())
+	if rr := doMux(mux, "POST", "/v1/mesh/intel", []byte(`[{"x":1}]`), h); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("tampered body: expected 401, got %d", rr.Code)
+	}
+	// Unregistered peer
+	h = sign("GET", "/v1/mesh/peers", nil, time.Now().Unix())
+	h["X-Gateway-ID"] = "ghost"
+	if rr := doMux(mux, "GET", "/v1/mesh/peers", nil, h); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("unregistered peer: expected 401, got %d", rr.Code)
+	}
+	// Peer signatures can NOT be used to register (keys enrol via the secret only)
+	h = sign("POST", "/v1/mesh/register", validRegisterBody("peer-1", b64Pub(pub)), time.Now().Unix())
+	if rr := doMux(mux, "POST", "/v1/mesh/register", validRegisterBody("peer-1", b64Pub(pub)), h); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("register via peer signature: expected 401, got %d", rr.Code)
+	}
+}
+
+func TestHeartbeatRequiresRegisteredNode(t *testing.T) {
+	srv := newAuthServer("k", false)
+	mux := srv.routes()
+	hdr := map[string]string{"X-Gateway-Secret": "k", "X-Gateway-ID": "ghost"}
+	if rr := doMux(mux, "POST", "/v1/mesh/heartbeat", nil, hdr); rr.Code != http.StatusNotFound {
+		t.Fatalf("unknown node heartbeat: expected 404, got %d", rr.Code)
+	}
+	delete(hdr, "X-Gateway-ID")
+	if rr := doMux(mux, "POST", "/v1/mesh/heartbeat", nil, hdr); rr.Code != http.StatusBadRequest {
+		t.Fatalf("missing node id: expected 400, got %d", rr.Code)
 	}
 }

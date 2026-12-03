@@ -72,6 +72,24 @@ func TestIssue_ClaimsRoundTrip(t *testing.T) {
 	if claims.Type != "session" {
 		t.Errorf("Type = %q, want %q", claims.Type, "session")
 	}
+	if claims.DPoPJKT() != "" {
+		t.Errorf("DPoPJKT = %q, want empty", claims.DPoPJKT())
+	}
+}
+
+func TestIssueWithDPoP_CnfRoundTrip(t *testing.T) {
+	const wantJKT = "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I"
+	tok, err := IssueWithDPoP("agent-dpop", "tenant-dpop", []string{"proxy:read"}, false, "", nil, "us-east-1", wantJKT)
+	if err != nil {
+		t.Fatalf("IssueWithDPoP: %v", err)
+	}
+	claims, err := Verify(tok)
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if claims.DPoPJKT() != wantJKT {
+		t.Fatalf("DPoPJKT = %q, want %q", claims.DPoPJKT(), wantJKT)
+	}
 }
 
 func TestIssue_TTLIs15Minutes(t *testing.T) {

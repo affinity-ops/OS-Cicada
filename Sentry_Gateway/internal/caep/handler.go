@@ -36,11 +36,53 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/asai/cicada/sentry/internal/gossip"
 	"github.com/asai/cicada/sentry/internal/ledger"
 )
+
+const (
+	// caepJTITTL keeps processed SET JTIs longer than the 5-minute iat window
+	// so no valid SET can be replayed before aging out (M-02).
+	caepJTITTL          = 10 * time.Minute
+	caepMaxReplayCache  = 100000
+)
+
+type jtiReplayCache struct {
+	mu          sync.Mutex
+	seen        map[string]time.Time
+	lastCleanup time.Time
+}
+
+func newJTIReplayCache() *jtiReplayCache {
+	return &jtiReplayCache{seen: make(map[string]time.Time)}
+}
+
+// checkAndRecord atomically verifies jti has not been processed within TTL and
+// records it. Returns false if jti is a replay or cache capacity is exceeded.
+func (c *jtiReplayCache) checkAndRecord(jti string, now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if now.Sub(c.lastCleanup) >= time.Minute || len(c.seen) >= caepMaxReplayCache {
+		for k, exp := range c.seen {
+			if !now.Before(exp) {
+				delete(c.seen, k)
+			}
+		}
+		c.lastCleanup = now
+	}
+	if exp, exists := c.seen[jti]; exists && now.Before(exp) {
+		return false
+	}
+	if len(c.seen) >= caepMaxReplayCache {
+		return false
+	}
+	c.seen[jti] = now.Add(caepJTITTL)
+	return true
+}
 
 // ── CAEP Event URI → Action Mapping ─────────────────────────────────────────
 
@@ -98,6 +140,8 @@ type CaepSubject struct {
 // Handler returns an http.HandlerFunc that processes inbound CAEP events.
 // It requires references to the gossip mesh and edge ledger, injected from main.go.
 func Handler(mesh *gossip.Mesh, el *ledger.EdgeLedger) http.HandlerFunc {
+	replayCache := newJTIReplayCache()
+
 	return func(w http.ResponseWriter, r *http.Request) {
 		// ── Rate limit: cap body size at 256KB ──────────────────────────
 		body, err := io.ReadAll(io.LimitReader(r.Body, 256*1024))
@@ -143,20 +187,36 @@ func Handler(mesh *gossip.Mesh, el *ledger.EdgeLedger) http.HandlerFunc {
 			}
 		}
 
-		// ── Validate event age (reject stale events > 5 minutes) ────────
-		if set.Iat > 0 {
-			eventAge := time.Now().Unix() - set.Iat
-			if eventAge > 300 {
-				log.Printf("[CAEP] REJECTED: stale event from %q — age %ds exceeds 300s limit", set.Iss, eventAge)
-				writeError(w, "event too old", http.StatusBadRequest)
-				return
-			}
-			// Reject future-dated events (clock skew tolerance: 30s)
-			if eventAge < -30 {
-				log.Printf("[CAEP] REJECTED: future-dated event from %q — age %ds", set.Iss, eventAge)
-				writeError(w, "event timestamp in future", http.StatusBadRequest)
-				return
-			}
+		// ── Validate event age (require positive iat, reject stale >5m or future >30s) (M-02) ──
+		if set.Iat <= 0 {
+			log.Printf("[CAEP] REJECTED: missing or non-positive iat (%d) from %q", set.Iat, set.Iss)
+			writeError(w, "missing or invalid iat timestamp", http.StatusBadRequest)
+			return
+		}
+		now := time.Now()
+		eventAge := now.Unix() - set.Iat
+		if eventAge > 300 {
+			log.Printf("[CAEP] REJECTED: stale event from %q — age %ds exceeds 300s limit", set.Iss, eventAge)
+			writeError(w, "event too old", http.StatusBadRequest)
+			return
+		}
+		// Reject future-dated events (clock skew tolerance: 30s)
+		if eventAge < -30 {
+			log.Printf("[CAEP] REJECTED: future-dated event from %q — age %ds", set.Iss, eventAge)
+			writeError(w, "event timestamp in future", http.StatusBadRequest)
+			return
+		}
+
+		// ── Validate jti presence and replay protection (M-02) ──────────
+		if strings.TrimSpace(set.Jti) == "" || len(set.Jti) > 256 {
+			log.Printf("[CAEP] REJECTED: missing or invalid jti from %q", set.Iss)
+			writeError(w, "missing or invalid jti", http.StatusBadRequest)
+			return
+		}
+		if !replayCache.checkAndRecord(set.Jti, now) {
+			log.Printf("[CAEP] REJECTED: replayed jti %q from %q", set.Jti, set.Iss)
+			writeError(w, "duplicate jti — replay detected", http.StatusConflict)
+			return
 		}
 
 		// ── Process each event in the SET ───────────────────────────────

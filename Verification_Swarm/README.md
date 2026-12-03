@@ -44,3 +44,8 @@ Or via the fleet startup script (recommended):
 ## Logs
 
 When run via `start_fleet.sh`, logs are written to `logs/swarm.log`.
+
+## Authentication & fail-closed behaviour
+
+* `/verify` and `/rate-limits/{tenant}` require `X-Gateway-Secret` or `Authorization: Bearer` equal to `SWARM_API_KEY` (falling back to `GATEWAY_INTERNAL_KEY` / `CICADA_INTERNAL_KEY`). With no secret configured they return `503` unless `CICADA_DEV_MODE=true`.
+* The swarm **never returns `ALLOW` on failure**: BYOK key errors, LLM errors/timeouts (`CICADA_SWARM_LLM_TIMEOUT`, `CICADA_SWARM_VERIFY_TIMEOUT`), pipeline exceptions and malformed model/score output all yield `BLOCK`.

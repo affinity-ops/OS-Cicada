@@ -37,7 +37,7 @@ async function runTests() {
       last_used: new Date().toISOString(),
       keys: {
         ed25519: pubKeyBase64,
-        mldsa: 'stub_mldsa_pub'
+        mldsa: ''
       }
     };
 
@@ -70,10 +70,9 @@ async function runTests() {
       session_id: cData.session_id,
       challenge_id: cData.challenge_id,
       ed25519_signature: ed25519Signature,
-      mldsa_signature: 'stub_mldsa_sig',
       public_keys: {
         ed25519: pubKeyBase64,
-        mldsa: 'stub_mldsa_pub'
+        mldsa: ''
       },
       device_metadata: {
         name: 'CI/CD Test Runner',
@@ -92,13 +91,53 @@ async function runTests() {
       throw new Error(`Test 336 Failed: Verification rejected. Status: ${vRes.status}, Error: ${vData.error}`);
     }
 
-    // Check Set-Cookie for cicada_master_session
-    const cookies = vRes.headers.get('set-cookie');
-    if (!cookies || !cookies.includes('cicada_master_session=')) {
-      throw new Error(`Test 336 Failed: HTTPOnly session cookie not established`);
+    // The verify endpoint (mobile-facing) must NOT mint a browser session cookie.
+    const verifyCookies = vRes.headers.get('set-cookie');
+    if (verifyCookies && verifyCookies.includes('cicada_master_session=')) {
+      throw new Error('Test 336 Failed: verify endpoint must not issue a session cookie to the mobile device');
     }
-
     console.log('✅ PASS | test_auth_verify_dual_signature');
+
+    // Test 4: Browser redeems the authenticated challenge exactly once via /status
+    const rRes = await fetch(`${API_BASE}/status?session_id=${cData.session_id}`, {
+      headers: { 'x-forwarded-for': '127.0.0.1' },
+    });
+    const rData = await rRes.json();
+    const cookies = rRes.headers.get('set-cookie');
+    if (rRes.status !== 200 || rData.status !== 'authenticated') {
+      throw new Error(`Test 337 Failed: Expected authenticated redemption, got ${rRes.status} ${JSON.stringify(rData)}`);
+    }
+    if (!cookies || !cookies.includes('cicada_master_session=') || !/HttpOnly/i.test(cookies)) {
+      throw new Error(`Test 337 Failed: signed HttpOnly session cookie not established`);
+    }
+    // JWT shape: three base64url segments
+    const cookieValue = cookies.split('cicada_master_session=')[1].split(';')[0];
+    if (cookieValue.split('.').length !== 3) {
+      throw new Error('Test 337 Failed: session cookie is not a signed JWT');
+    }
+    console.log('✅ PASS | test_auth_status_redeem_sets_signed_cookie');
+
+    // Test 5: Replay of the same challenge must NOT mint a second session
+    const replayRes = await fetch(`${API_BASE}/status?session_id=${cData.session_id}`, {
+      headers: { 'x-forwarded-for': '127.0.0.1' },
+    });
+    if (replayRes.status === 200 || (replayRes.headers.get('set-cookie') || '').includes('cicada_master_session=')) {
+      throw new Error(`Test 338 Failed: challenge replay was accepted (status ${replayRes.status})`);
+    }
+    console.log('✅ PASS | test_auth_challenge_single_use');
+
+    // Test 6: Forged cookie must be rejected on privileged APIs
+    const forged = await fetch('http://localhost:3005/api/auth/devices', {
+      headers: { Cookie: 'cicada_master_session=a.b.c' },
+    });
+    if (forged.status !== 401) {
+      throw new Error(`Test 339 Failed: forged cookie was not rejected (status ${forged.status})`);
+    }
+    const noCookie = await fetch('http://localhost:3005/api/internal/license/list');
+    if (noCookie.status !== 401) {
+      throw new Error(`Test 339 Failed: unauthenticated license list not rejected (status ${noCookie.status})`);
+    }
+    console.log('✅ PASS | test_forged_and_missing_session_rejected');
     console.log('\nAll Master Admin Panel security tests passed successfully!');
 
   } catch (error) {

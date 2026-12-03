@@ -55,6 +55,7 @@ import (
 	"time"
 
 	"github.com/asai/cicada/sentry/internal/agentcache"
+	"github.com/asai/cicada/sentry/internal/dpop"
 	"github.com/asai/cicada/sentry/internal/pipeline"
 	"github.com/asai/cicada/sentry/internal/prerequisite"
 	"github.com/asai/cicada/sentry/internal/store"
@@ -309,16 +310,26 @@ func Handler() http.HandlerFunc {
 			return
 		}
 
-		// Bearer token authentication
+		// Bearer / DPoP token authentication
 		expectedToken := os.Getenv("CICADA_AEGIS_TOKEN")
 		if expectedToken == "" {
 			writeError(w, nil, errInternal, "CICADA_AEGIS_TOKEN not configured")
 			return
 		}
-		auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if subtle.ConstantTimeCompare([]byte(auth), []byte(expectedToken)) != 1 {
+		rawTok, authScheme := dpop.ExtractAuthToken(r)
+		if rawTok == "" || subtle.ConstantTimeCompare([]byte(rawTok), []byte(expectedToken)) != 1 {
 			writeError(w, nil, errInvalidRequest, "invalid master signature")
 			return
+		}
+		if dpop.IsEnforced() || authScheme == "DPoP" || r.Header.Get(dpop.HeaderName) != "" {
+			if _, err := dpop.VerifyProof(r.Header.Get(dpop.HeaderName), dpop.VerifyOptions{
+				Method:      r.Method,
+				HTU:         dpop.RequestHTU(r),
+				AccessToken: rawTok,
+			}); err != nil {
+				writeError(w, nil, errInvalidRequest, fmt.Sprintf("invalid DPoP proof: %v", err))
+				return
+			}
 		}
 
 		var req Request
@@ -388,9 +399,11 @@ func handleToolCall(w http.ResponseWriter, r *http.Request, req Request) {
 	log.Printf("[MCP] Tool call: %s args=%v", params.Name, params.Arguments)
 
 	// Unified 9-Layer Admission Pipeline evaluation before tool dispatch.
-	mcpCallerAgent := strings.TrimSpace(r.Header.Get("X-Cicada-Agent-ID"))
-	if mcpCallerAgent == "" {
-		mcpCallerAgent = "aegis-mcp-caller"
+	// Pin caller identity to the authenticated Aegis MCP principal rather than
+	// allowing an untrusted X-Cicada-Agent-ID header to override it (H-09).
+	const mcpCallerAgent = "aegis-mcp-caller"
+	if claimed := strings.TrimSpace(r.Header.Get("X-Cicada-Agent-ID")); claimed != "" && claimed != mcpCallerAgent {
+		log.Printf("[MCP] Ignoring untrusted X-Cicada-Agent-ID=%q; using authenticated identity %q", claimed, mcpCallerAgent)
 	}
 	targetURL := r.Header.Get("X-Cicada-Target-URL")
 	mcpTools, mcpToolsErr := agentcache.GetTools(ctx, mcpCallerAgent)
@@ -404,14 +417,18 @@ func handleToolCall(w http.ResponseWriter, r *http.Request, req Request) {
 		mcpPrereqMap = map[string]string{"__manifest_unavailable__": "__lookup_failed__"}
 		mcpResolvedTool = ""
 	}
+	mcpProvenance := strings.TrimSpace(r.Header.Get("X-Cicada-Content-Provenance"))
+	if strings.EqualFold(mcpProvenance, "internal") {
+		mcpProvenance = ""
+	}
 	mcpPipeRes := pipeline.Evaluate(ctx, pipeline.Request{
 		AgentID:         mcpCallerAgent,
-		TenantID:        r.Header.Get("X-Cicada-Tenant-ID"),
-		SessionID:       r.Header.Get("X-Cicada-Session-ID"),
+		TenantID:        "",
+		SessionID:       "",
 		HTTPMethod:      r.Method,
 		TargetURL:       targetURL,
 		Body:            string(req.Params),
-		Provenance:      r.Header.Get("X-Cicada-Content-Provenance"),
+		Provenance:      mcpProvenance,
 		ToolID:          mcpResolvedTool,
 		PrerequisiteMap: mcpPrereqMap,
 		LedgerCheckFn: func(reqTool string) bool {

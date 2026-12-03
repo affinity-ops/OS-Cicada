@@ -53,12 +53,9 @@ export default function MasterAdminLogin() {
         if (data.status === 'authenticated') {
           setStatus('success');
           clearInterval(interval);
-          // Small delay for UX, then redirect
+          // Small delay for UX, then redirect.
+          // The signed HttpOnly cicada_master_session cookie was set server-side by /api/auth/status.
           setTimeout(() => {
-            // Ideally set cookie here, or API has already set it
-            // Assuming we just use the browser sessionStorage for this dev pass or relying on middleware
-            // But since this is a demonstration of the flow, let's redirect to root
-            document.cookie = `cicada_master_session=${sessionId}; path=/; max-age=86400; SameSite=Strict`;
             router.push('/');
           }, 1500);
         } else if (data.status === 'expired' || res.status === 404) {

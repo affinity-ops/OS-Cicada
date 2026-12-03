@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -29,14 +30,29 @@ func proxyScopeForMethod(method string) string {
 	}
 }
 
+// isLoopbackRemoteAddr returns true only when r.RemoteAddr parses to a
+// loopback IP address (127.0.0.0/8 or ::1).
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 // registrationSecretOK enforces the provisioning credential on EVAR issuance.
 // The caller (Core API provisioning, or an operator's CLI) must present
 // X-Gateway-Secret == CICADA_INTERNAL_KEY. Without a configured key the
-// endpoint is only open in CICADA_DEV_MODE.
+// endpoint is only open in CICADA_DEV_MODE AND strictly from loopback RemoteAddr (H-14).
 func registrationSecretOK(r *http.Request) (bool, string) {
 	want := os.Getenv("CICADA_INTERNAL_KEY")
 	if want == "" {
 		if os.Getenv("CICADA_DEV_MODE") == "true" {
+			if !isLoopbackRemoteAddr(r.RemoteAddr) {
+				return false, `{"error":"anonymous dev-mode registration is restricted to loopback addresses"}`
+			}
 			return true, ""
 		}
 		return false, `{"error":"registration disabled: CICADA_INTERNAL_KEY is not configured"}`

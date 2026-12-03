@@ -93,16 +93,26 @@ func TestHistoryKey_Format(t *testing.T) {
 // ── Redis Z Value ─────────────────────────────────────────────────────────────
 
 func TestRedisZValue(t *testing.T) {
-	z := redisZValue(1714200000.0, 42)
-	if z.Score != 1714200000.0 {
-		t.Errorf("z.Score = %f, want 1714200000.0", z.Score)
+	z1 := redisZValue(1714200000.0, 42)
+	z2 := redisZValue(1714200060.0, 42)
+	if z1.Score != 1714200000.0 {
+		t.Errorf("z1.Score = %f, want 1714200000.0", z1.Score)
 	}
-	member, ok := z.Member.(string)
-	if !ok {
+	m1, ok1 := z1.Member.(string)
+	m2, ok2 := z2.Member.(string)
+	if !ok1 || !ok2 {
 		t.Fatal("z.Member should be a string")
 	}
-	if member != "42" {
-		t.Errorf("z.Member = %q, want %q", member, "42")
+	if m1 == m2 {
+		t.Fatalf("two distinct buckets with same count must have distinct ZSET members, both got %q", m1)
+	}
+	val1, ok := parseZSetCount(m1)
+	if !ok || val1 != 42 {
+		t.Errorf("parseZSetCount(%q) = (%v, %v), want (42, true)", m1, val1, ok)
+	}
+	// Backwards-compatible legacy bare-count member
+	if legacy, ok := parseZSetCount("42"); !ok || legacy != 42 {
+		t.Errorf("parseZSetCount(\"42\") = (%v, %v), want (42, true)", legacy, ok)
 	}
 }
 

@@ -12,12 +12,21 @@ use Illuminate\Support\Str;
 
 /**
  * Tests for the Operator Dashboard (Zone 4) endpoints.
- * These routes use operator.auth middleware which inspects OPERATOR_API_KEY.
- * When not set, it allows all requests (graceful mode).
+ * These routes use fail-closed operator.auth middleware requiring OPERATOR_API_KEY
+ * and a matching X-Operator-Key header.
  */
 class DashboardControllerTest extends TestCase
 {
     use DatabaseTransactions;
+
+    private const TEST_OPERATOR_KEY = 'test-operator-key-dashboard-suite';
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        config()->set('services.operator.api_key', self::TEST_OPERATOR_KEY);
+        $this->withHeaders(['X-Operator-Key' => self::TEST_OPERATOR_KEY]);
+    }
 
     private function seedSampleData(): void
     {

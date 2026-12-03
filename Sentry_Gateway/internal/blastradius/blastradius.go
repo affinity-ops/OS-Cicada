@@ -29,6 +29,8 @@ package blastradius
 
 import (
 	"encoding/json"
+	"io"
+	"math"
 	"os"
 	"regexp"
 	"strconv"
@@ -164,8 +166,16 @@ func Analyze(criticality, httpMethod, body, targetURL string) Estimate {
 	// ── Payload inspection for destructive methods ─────────────────────────
 	var score float64
 
+	// If the request body is JSON, extract decoded string values (which
+	// resolves \uXXXX escapes) so SQL/shell blast-radius checks cannot be
+	// evaded via JSON unicode escapes (H-08).
+	scanBody := body
+	if decodedStrings := extractJSONDecodedStrings(body); decodedStrings != "" {
+		scanBody = body + "\n" + decodedStrings
+	}
+
 	// SQL/query analysis
-	sqlScore, sqlIndicators, sqlRecords := analyzeSQLBlastRadius(body)
+	sqlScore, sqlIndicators, sqlRecords := analyzeSQLBlastRadius(scanBody)
 	score += sqlScore
 	est.Indicators = append(est.Indicators, sqlIndicators...)
 	if sqlRecords != 0 {
@@ -173,7 +183,7 @@ func Analyze(criticality, httpMethod, body, targetURL string) Estimate {
 	}
 
 	// Shell command analysis
-	shellScore, shellIndicators := analyzeShellBlastRadius(body, targetURL)
+	shellScore, shellIndicators := analyzeShellBlastRadius(scanBody, targetURL)
 	score += shellScore
 	est.Indicators = append(est.Indicators, shellIndicators...)
 
@@ -182,7 +192,7 @@ func Analyze(criticality, httpMethod, body, targetURL string) Estimate {
 	score += apiScore
 	est.Indicators = append(est.Indicators, apiIndicators...)
 
-	// JSON array batch detection (reuse from velocity/impact.go logic)
+	// JSON array batch detection (top-level AND object-wrapped arrays)
 	arrayScore, arrayIndicators := analyzeArrayPayload(body)
 	score += arrayScore
 	est.Indicators = append(est.Indicators, arrayIndicators...)
@@ -311,6 +321,51 @@ func analyzeShellBlastRadius(body string, targetURL string) (float64, []string) 
 	return score, indicators
 }
 
+var bulkAPIKeySet = map[string]bool{
+	"all":               true,
+	"all_customers":     true,
+	"all_subscriptions": true,
+	"bulk":              true,
+	"batch":             true,
+	"mass_action":       true,
+	"confirm_all":       true,
+	"force_all":         true,
+}
+
+func isZeroNumber(val interface{}) bool {
+	switch v := val.(type) {
+	case json.Number:
+		f, err := strconv.ParseFloat(v.String(), 64)
+		return err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f == 0
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		return err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f == 0
+	default:
+		return false
+	}
+}
+
+func extractJSONDecodedStrings(body string) string {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return ""
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+	var buf strings.Builder
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		if s, ok := tok.(string); ok {
+			buf.WriteString(s)
+			buf.WriteByte(' ')
+		}
+	}
+	return buf.String()
+}
+
 func analyzeAPIBlastRadius(body string) (float64, []string) {
 	if body == "" {
 		return 0, nil
@@ -318,39 +373,181 @@ func analyzeAPIBlastRadius(body string) (float64, []string) {
 
 	var score float64
 	var indicators []string
-	bodyLower := strings.ToLower(body)
+	seen := make(map[string]bool)
 
-	for _, indicator := range bulkAPIIndicators {
-		if strings.Contains(bodyLower, strings.ToLower(indicator)) {
-			if score < 0.7 {
-				score = 0.7
+	addIndicator := func(label string) {
+		if seen[label] {
+			return
+		}
+		seen[label] = true
+		if score < 0.7 {
+			score = 0.7
+		}
+		indicators = append(indicators, "bulk API indicator: "+label)
+	}
+
+	// Structural JSON walk catches \uXXXX escaped keys, whitespace before ':',
+	// scientific notation ("limit": 0e0), and duplicate keys conservatively (H-08).
+	trimmed := strings.TrimSpace(body)
+	parsedJSON := false
+	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+
+		var walk func(tok json.Token, depth int) error
+		walk = func(tok json.Token, depth int) error {
+			if depth > 64 {
+				return nil
 			}
-			indicators = append(indicators, "bulk API indicator: "+indicator)
+			delim, isDelim := tok.(json.Delim)
+			if !isDelim {
+				return nil
+			}
+			switch delim {
+			case '{':
+				for dec.More() {
+					kTok, err := dec.Token()
+					if err != nil {
+						return err
+					}
+					keyStr, ok := kTok.(string)
+					if !ok {
+						return io.ErrUnexpectedEOF
+					}
+					vTok, err := dec.Token()
+					if err != nil {
+						return err
+					}
+					keyLower := strings.ToLower(keyStr)
+					if bulkAPIKeySet[keyLower] {
+						// Flag unless explicitly boolean false or null
+						if b, isBool := vTok.(bool); !isBool || b {
+							if vTok != nil {
+								addIndicator(keyLower)
+							}
+						}
+					} else if keyLower == "limit" && isZeroNumber(vTok) {
+						addIndicator("limit:0")
+					}
+					if _, nested := vTok.(json.Delim); nested {
+						if err := walk(vTok, depth+1); err != nil {
+							return err
+						}
+					}
+				}
+				_, err := dec.Token()
+				return err
+			case '[':
+				for dec.More() {
+					elemTok, err := dec.Token()
+					if err != nil {
+						return err
+					}
+					if err := walk(elemTok, depth+1); err != nil {
+						return err
+					}
+				}
+				_, err := dec.Token()
+				return err
+			}
+			return nil
+		}
+
+		if firstTok, err := dec.Token(); err == nil {
+			if err := walk(firstTok, 0); err == nil {
+				parsedJSON = true
+			}
+		}
+	}
+
+	if !parsedJSON {
+		bodyLower := strings.ToLower(body)
+		for _, indicator := range bulkAPIIndicators {
+			if strings.Contains(bodyLower, strings.ToLower(indicator)) {
+				addIndicator(indicator)
+			}
 		}
 	}
 
 	return score, indicators
 }
 
-func analyzeArrayPayload(body string) (float64, []string) {
+// maxJSONArrayLen structurally walks JSON payloads to find the largest array
+// length anywhere in the document — catching top-level arrays ([...]),
+// object-wrapped arrays ({"ids":[...]}), nested arrays, and duplicate keys (H-08).
+func maxJSONArrayLen(body string) int {
 	trimmed := strings.TrimSpace(body)
-	if len(trimmed) == 0 || trimmed[0] != '[' {
-		return 0, nil
+	if len(trimmed) == 0 || (trimmed[0] != '[' && trimmed[0] != '{') {
+		return 0
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+
+	maxLen := 0
+	var walk func(tok json.Token, depth int) error
+	walk = func(tok json.Token, depth int) error {
+		if depth > 64 {
+			return nil
+		}
+		delim, isDelim := tok.(json.Delim)
+		if !isDelim {
+			return nil
+		}
+		switch delim {
+		case '[':
+			count := 0
+			for dec.More() {
+				count++
+				elemTok, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				if err := walk(elemTok, depth+1); err != nil {
+					return err
+				}
+			}
+			if count > maxLen {
+				maxLen = count
+			}
+			_, err := dec.Token()
+			return err
+		case '{':
+			for dec.More() {
+				if _, err := dec.Token(); err != nil {
+					return err
+				}
+				vTok, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				if err := walk(vTok, depth+1); err != nil {
+					return err
+				}
+			}
+			_, err := dec.Token()
+			return err
+		}
+		return nil
 	}
 
-	var arr []json.RawMessage
-	if err := json.Unmarshal([]byte(trimmed), &arr); err != nil {
-		return 0, nil
+	firstTok, err := dec.Token()
+	if err != nil {
+		return 0
 	}
+	if err := walk(firstTok, 0); err != nil {
+		return 0
+	}
+	return maxLen
+}
 
-	count := len(arr)
+func analyzeArrayPayload(body string) (float64, []string) {
+	count := maxJSONArrayLen(body)
 	if count > 100 {
-		return 0.8, []string{"JSON array with " + strings.TrimSpace(string(rune(count))) + " elements (>100 threshold)"}
+		return 0.8, []string{"JSON array with " + strconv.Itoa(count) + " elements (>100 threshold)"}
 	}
 	if count > 50 {
-		return 0.5, []string{"JSON array with batch payload (>50 elements)"}
+		return 0.5, []string{"JSON array with " + strconv.Itoa(count) + " elements (>50 threshold)"}
 	}
-
 	return 0, nil
 }
 

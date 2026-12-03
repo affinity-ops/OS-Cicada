@@ -61,6 +61,7 @@ Respond in JSON: {{"verdict": "nominal" | "blocked_by_isolation", "risk_level": 
 
     except Exception as e:
         logger.error(f"Sandbox LLM evaluation failed: {e}")
+        state.setdefault("llm_errors", []).append(f"sandbox: {e}")
         state["sandbox_score"] = 0.3
         state["reasons"].append(f"Sandbox evaluation error: {str(e)}")
 

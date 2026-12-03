@@ -30,3 +30,8 @@ Or via the fleet startup script:
 ## Logs
 
 When run via `start_fleet.sh`, logs are written to `logs/saga.log`.
+
+## Fail-closed behaviour
+
+* `saga_worker.py` refuses to sign or dispatch webhooks when `CICADA_WEBHOOK_SECRET` is empty (the job is routed to the DLQ) and passes an explicit `(connect, read)` timeout (`CICADA_SAGA_HTTP_CONNECT_TIMEOUT` / `CICADA_SAGA_HTTP_READ_TIMEOUT`) on every outbound request.
+* `archival_worker.py` only `DROP`s an audit-ledger partition after the Parquet archive is **confirmed durable in S3** (upload + `HEAD` size match). If `AWS_BUCKET` is unset or archival fails, the partition is kept.

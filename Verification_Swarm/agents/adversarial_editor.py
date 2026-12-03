@@ -75,6 +75,7 @@ Respond in JSON:
 
     except Exception as e:
         logger.error(f"Adversarial evaluation failed: {e}")
+        state.setdefault("llm_errors", []).append(f"adversarial: {e}")
         state["adversarial_score"] = 0.3
         state["reasons"].append(f"Adversarial evaluation error: {str(e)}")
 

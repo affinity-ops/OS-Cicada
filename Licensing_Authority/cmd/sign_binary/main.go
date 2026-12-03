@@ -89,7 +89,9 @@ func main() {
 
 	// 6. Generate the Post-Quantum Signature (ML-DSA-65).
 	var sigMLDSA65 [mldsa65.SignatureSize]byte
-	mldsa65.SignTo(&mldsaPriv, hash[:], nil, false, sigMLDSA65[:])
+	if err := mldsa65.SignTo(&mldsaPriv, hash[:], nil, false, sigMLDSA65[:]); err != nil {
+		log.Fatalf("Failed to generate ML-DSA-65 signature: %v", err)
+	}
 
 	// 7. Package the final manifest artifact.
 	manifest := &BinaryManifest{

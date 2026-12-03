@@ -1,8 +1,9 @@
 // © 2026 Patrick Matthews (Affinity Ops / Affinity Smart AI)
 // SPDX-License-Identifier: Apache-2.0
 
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { getDb, initSchema, migrateFromJson } from '../../../../lib/db';
+import { verifyMasterSession } from '../../../../lib/session';
 
 interface DeviceRow {
   id: string;
@@ -15,7 +16,12 @@ interface DeviceRow {
   mldsa_pub: string;
 }
 
-export async function GET() {
+export async function GET(request: NextRequest) {
+  const claims = await verifyMasterSession(request.cookies.get('cicada_master_session')?.value);
+  if (!claims) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
   try {
     initSchema();
     migrateFromJson();
@@ -39,6 +45,6 @@ export async function GET() {
     return NextResponse.json({ devices });
   } catch (error) {
     console.error('Failed to read devices:', error);
-    return NextResponse.json({ devices: [] });
+    return NextResponse.json({ error: 'Failed to read devices' }, { status: 500 });
   }
 }

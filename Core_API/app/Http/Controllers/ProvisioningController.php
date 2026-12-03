@@ -261,7 +261,10 @@ class ProvisioningController extends Controller
 
             try {
                 $swarmUrl = rtrim(env('CICADA_SWARM_URL', 'http://localhost:9091'), '/');
-                $swarmResponse = Http::timeout(30)->post("{$swarmUrl}/verify", [
+                $swarmSecret = (string) (env('SWARM_API_KEY') ?: env('GATEWAY_INTERNAL_KEY', ''));
+                $swarmResponse = Http::timeout(30)
+                    ->withHeaders(['X-Gateway-Secret' => $swarmSecret])
+                    ->post("{$swarmUrl}/verify", [
                     'tenant_id'          => $tenantId,
                     'agent_id'           => $agentId,
                     'agent_name'         => $validated['agent_name'],

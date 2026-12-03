@@ -7,7 +7,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "setup:admin-device": "node scripts/setup_admin.js"
+    "setup:admin-device": "node scripts/setup_admin.js",
+    "test:session": "node --experimental-strip-types --no-warnings scripts/test_session_lib.mjs"
   },
   "dependencies": {
     "better-sqlite3": "^12.10.0",

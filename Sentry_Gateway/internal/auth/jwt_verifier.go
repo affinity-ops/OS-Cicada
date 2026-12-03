@@ -17,6 +17,8 @@ type EVARPayload struct {
 	ModelIntended           string                 `json:"model"`
 	CertifiedReversalRoutes map[string]interface{} `json:"certified_reversal_routes"`
 	DataResidencyRegion     string                 `json:"region,omitempty"`
+	// Confirmation holds the optional RFC 9449 DPoP key thumbprint (`cnf.jkt`).
+	Confirmation            *ConfirmationClaim     `json:"cnf,omitempty"`
 
 	// Phase H2.2 - Enterprise Identity Federation
 	// Currently, Sentry relies on the X-Cicada-User-Context header for human mapping.
@@ -25,6 +27,14 @@ type EVARPayload struct {
 	// HumanOwnerID string `json:"human_owner_oidc,omitempty"`
 
 	jwt.RegisteredClaims
+}
+
+// DPoPJKT returns the bound RFC 7638 JWK thumbprint if this EVAR is DPoP-bound.
+func (p *EVARPayload) DPoPJKT() string {
+	if p == nil || p.Confirmation == nil {
+		return ""
+	}
+	return p.Confirmation.JKT
 }
 
 // VerifyEVARToken organically parses the EdDSA JWT string and validates timing and signature

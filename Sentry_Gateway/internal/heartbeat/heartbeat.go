@@ -13,6 +13,7 @@ import (
 	"os"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -268,6 +269,13 @@ func (w *Worker) beat(ctx context.Context) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Gateway-ID", w.gatewayID)
+	secret := strings.TrimSpace(os.Getenv("GATEWAY_INTERNAL_KEY"))
+	if secret == "" {
+		secret = strings.TrimSpace(os.Getenv("CICADA_INTERNAL_KEY"))
+	}
+	if secret != "" {
+		req.Header.Set("X-Gateway-Secret", secret)
+	}
 
 	resp, err := w.client.Do(req)
 	if err != nil {

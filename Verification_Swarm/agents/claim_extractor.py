@@ -54,9 +54,11 @@ boundaries it operates within. Maximum 15 claims."""
         else:
             state["extracted_claims"] = []
             state["reasons"].append("Claim extraction returned non-list format.")
+            state.setdefault("llm_errors", []).append("claim_extractor: malformed (non-list) response")
 
     except Exception as e:
         logger.error(f"Claim extraction failed: {e}")
+        state.setdefault("llm_errors", []).append(f"claim_extractor: {e}")
         state["extracted_claims"] = []
         state["reasons"].append(f"Claim extraction error: {str(e)}")
 

@@ -108,13 +108,13 @@ type presidioEntity struct {
 }
 
 // presidioAnalyze calls the Presidio Analyzer sidecar for NER-based PII detection.
-// Returns nil slice and nil error if Presidio is not configured — the caller
-// falls through to regex inspection. Returns an error only for parse failures;
-// network errors are treated as "not configured" to maintain fail-open behaviour.
-func presidioAnalyze(text string) ([]presidioEntity, error) {
+// Returns (entities, succeeded, err). `succeeded` is true ONLY when Presidio was
+// configured, responded with HTTP 200, and returned valid JSON. On any error or
+// non-200 status, `succeeded` is false so callers ALWAYS run regex PII fallback (H-07).
+func presidioAnalyze(text string) ([]presidioEntity, bool, error) {
 	serviceURL := os.Getenv("PRESIDIO_ANALYZER_URL")
 	if serviceURL == "" {
-		return nil, nil // Presidio not configured — regex fallback will run
+		return nil, false, nil // Presidio not configured — regex fallback will run
 	}
 
 	body, err := json.Marshal(presidioAnalyzeRequest{
@@ -126,7 +126,7 @@ func presidioAnalyze(text string) ([]presidioEntity, error) {
 		ScoreThreshold: 0.60,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("marshal presidio request: %w", err)
+		return nil, false, fmt.Errorf("marshal presidio request: %w", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -134,27 +134,60 @@ func presidioAnalyze(text string) ([]presidioEntity, error) {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, serviceURL+"/analyze", bytes.NewReader(body))
 	if err != nil {
-		return nil, nil // treat request build failure as unconfigured
+		return nil, false, fmt.Errorf("build presidio request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := presidioClient.Do(req)
 	if err != nil {
-		// Network failure — fail open (regex fallback runs).
-		return nil, nil
+		// Network failure — regex PII fallback MUST run.
+		return nil, false, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, nil
+		return nil, false, fmt.Errorf("presidio returned HTTP %d", resp.StatusCode)
 	}
 
 	var entities []presidioEntity
 	if err := json.NewDecoder(resp.Body).Decode(&entities); err != nil {
-		return nil, fmt.Errorf("decode presidio response: %w", err)
+		return nil, false, fmt.Errorf("decode presidio response: %w", err)
 	}
 
-	return entities, nil
+	return entities, true, nil
+}
+
+// isVerifiedBinaryMedia returns true ONLY when the claimed Content-Type is a
+// binary media format (image/*, audio/*, video/*, application/pdf) AND the raw
+// payload's magic bytes (detected via http.DetectContentType) genuinely match
+// that binary media type. Never trusts client Content-Type alone, and never
+// skips application/octet-stream, *gzip*, or *zip* (H-07).
+func isVerifiedBinaryMedia(body []byte, contentType string) bool {
+	if len(body) == 0 {
+		return false
+	}
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+	if semi := strings.IndexByte(ct, ';'); semi >= 0 {
+		ct = strings.TrimSpace(ct[:semi])
+	}
+	var wantPrefix string
+	switch {
+	case strings.HasPrefix(ct, "image/"):
+		wantPrefix = "image/"
+	case strings.HasPrefix(ct, "audio/"):
+		wantPrefix = "audio/"
+	case strings.HasPrefix(ct, "video/"):
+		wantPrefix = "video/"
+	case ct == "application/pdf":
+		wantPrefix = "application/pdf"
+	default:
+		// application/octet-stream, *gzip*, *zip*, text/*, application/json, etc.
+		// are NEVER skipped based on Content-Type.
+		return false
+	}
+
+	sniffed := strings.ToLower(http.DetectContentType(body))
+	return strings.HasPrefix(sniffed, wantPrefix)
 }
 
 // presidioEntityToFinding maps a Presidio entity type to a Cicada Finding.
@@ -246,43 +279,44 @@ func Inspect(body []byte, contentType string, bodyLen int64) Inspection {
 		}
 	}
 
-	// ── Skip binary content ───────────────────────────────────────────────────
-	// Pattern scanning on images, audio, PDFs produces false positives.
-	// Volume check above still applies — large binary responses are anomalous.
-	ct := strings.ToLower(contentType)
-	if strings.HasPrefix(ct, "image/") || strings.HasPrefix(ct, "audio/") ||
-		strings.HasPrefix(ct, "video/") || ct == "application/pdf" ||
-		ct == "application/octet-stream" || strings.Contains(ct, "zip") ||
-		strings.Contains(ct, "gzip") {
-		return Inspection{Block: false, Findings: nil, RiskScore: 0.0, Method: "skipped-binary"}
-	}
+	// ── Skip PII scanning ONLY for verified binary media (H-07) ──────────────
+	// Never trust client/upstream Content-Type alone (e.g. application/octet-stream,
+	// *gzip*, or spoofed image/* carrying plaintext secrets). Credential regexes
+	// still run even on media payloads to catch polyglot secret smuggling.
+	verifiedMedia := isVerifiedBinaryMedia(body, contentType)
 
 	bodyStr := string(body)
 	maxRisk := 0.0
 
 	// ── Tier 1: Presidio NER ──────────────────────────────────────────────────
-	entities, _ := presidioAnalyze(bodyStr)
-	if len(entities) > 0 {
-		method = "presidio"
-		for _, e := range entities {
-			f := presidioEntityToFinding(e)
-			findings = append(findings, f)
-			risk := severityToRisk(f.Severity)
-			if risk > maxRisk {
-				maxRisk = risk
+	var entities []presidioEntity
+	var presidioRan bool
+	if !verifiedMedia {
+		entities, presidioRan, _ = presidioAnalyze(bodyStr)
+		if len(entities) > 0 {
+			method = "presidio"
+			for _, e := range entities {
+				f := presidioEntityToFinding(e)
+				findings = append(findings, f)
+				risk := severityToRisk(f.Severity)
+				if risk > maxRisk {
+					maxRisk = risk
+				}
 			}
 		}
 	}
 
 	// ── Tier 2: Regex (always runs for credentials; fallback for PII) ─────────
-	// Credentials are ALWAYS scanned by regex regardless of whether Presidio ran —
-	// NER models are not reliably trained on provider-specific key formats.
-	// PII patterns run only when Presidio is not configured.
-	presidioRan := len(entities) > 0 || os.Getenv("PRESIDIO_ANALYZER_URL") != ""
+	// Credentials are ALWAYS scanned by regex regardless of Content-Type or
+	// Presidio availability. PII patterns run whenever Presidio did not
+	// successfully analyze the body (including Presidio network/HTTP/JSON errors).
 	for _, p := range patterns {
+		if verifiedMedia && p.category == "pii" {
+			continue
+		}
 		if presidioRan && p.category == "pii" {
-			// Presidio handles PII with better contextual accuracy — skip regex PII
-			// to avoid duplicate findings (both would reference the same data).
+			// Presidio succeeded and handles PII with better contextual accuracy —
+			// skip regex PII to avoid duplicate findings.
 			continue
 		}
 		if p.re.MatchString(bodyStr) {
@@ -305,6 +339,9 @@ func Inspect(body []byte, contentType string, bodyLen int64) Inspection {
 	}
 
 	if len(findings) == 0 {
+		if verifiedMedia {
+			return Inspection{Block: false, Findings: nil, RiskScore: 0.0, Method: "skipped-binary"}
+		}
 		return Inspection{Block: false, Findings: nil, RiskScore: 0.0, Method: method}
 	}
 

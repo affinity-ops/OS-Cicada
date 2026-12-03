@@ -26,6 +26,9 @@ from openai import OpenAI
 logger = logging.getLogger("BYOKProvider")
 
 DATABASE_URL = os.environ.get("CICADA_POSTGRES_URL", "")
+# Hard per-request timeout for every tenant LLM call (seconds). Timeouts surface as
+# exceptions which the swarm treats as FAIL-CLOSED (BLOCK).
+LLM_TIMEOUT_SECONDS = float(os.environ.get("CICADA_SWARM_LLM_TIMEOUT", "30"))
 
 def _get_laravel_key() -> bytes:
     """
@@ -177,16 +180,20 @@ def get_tenant_openai_client(tenant_id: str) -> OpenAI:
         client = OpenAI(
             api_key=api_key,
             base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+            timeout=LLM_TIMEOUT_SECONDS,
+            max_retries=1,
         )
         logger.info(f"Created BYOK Gemini client for tenant {tenant_id} (via OpenAI-compat)")
     elif provider == "anthropic":
         client = OpenAI(
             api_key=api_key,
             base_url="https://api.anthropic.com/v1/",
+            timeout=LLM_TIMEOUT_SECONDS,
+            max_retries=1,
         )
         logger.info(f"Created BYOK Anthropic client for tenant {tenant_id} (via OpenAI-compat)")
     else:
-        client = OpenAI(api_key=api_key)
+        client = OpenAI(api_key=api_key, timeout=LLM_TIMEOUT_SECONDS, max_retries=1)
         logger.info(f"Created BYOK OpenAI client for tenant {tenant_id}")
 
     return client

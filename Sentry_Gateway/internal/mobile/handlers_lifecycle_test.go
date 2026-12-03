@@ -4,13 +4,19 @@
 package mobile
 
 import (
+	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/asai/cicada/sentry/pkg/pqc"
+	"github.com/go-chi/chi/v5"
 )
 
 func TestHybridDecisionSignature_EnforcesLogicalAND(t *testing.T) {
@@ -105,5 +111,79 @@ func TestVerifyHeartbeatPoP_AndShortPubSafety(t *testing.T) {
 	// shortPub must never panic on short/empty strings.
 	for _, s := range []string{"", "a", "short", "123456789012", pubB64} {
 		_ = shortPub(s)
+	}
+}
+
+func TestPushTokenAndQuorum_RequireDevicePoPOrOperatorAuth(t *testing.T) {
+	t.Setenv("CICADA_INTERNAL_KEY", "test-internal-secret")
+	t.Setenv("CICADA_OPERATOR_KEY", "test-operator-secret")
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+	now := time.Now().UTC()
+	ts := now.Format(time.RFC3339)
+	pubB64 := base64.StdEncoding.EncodeToString(pub)
+
+	// 1. Unauthenticated POST /v1/mobile/push-token MUST be rejected (401)
+	unauthBody, _ := json.Marshal(PushTokenRequest{
+		PushToken:             "fcm-tok-1",
+		Platform:              "ios",
+		Ed25519PubFingerprint: pubB64,
+	})
+	rr1 := httptest.NewRecorder()
+	HandlePushToken(rr1, httptest.NewRequest(http.MethodPost, "/v1/mobile/push-token", bytes.NewReader(unauthBody)))
+	if rr1.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated push-token, got %d: %s", rr1.Code, rr1.Body.String())
+	}
+
+	// 2. Valid device PoP passes push-token auth (hits DB==nil -> 503, not 401)
+	sig := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte("push-token:"+pubB64+":ios:fcm-tok-1:"+ts)))
+	authBody, _ := json.Marshal(PushTokenRequest{
+		PushToken:             "fcm-tok-1",
+		Platform:              "ios",
+		Ed25519PubFingerprint: pubB64,
+		Timestamp:             ts,
+		SignatureEd25519:      sig,
+	})
+	rr2 := httptest.NewRecorder()
+	HandlePushToken(rr2, httptest.NewRequest(http.MethodPost, "/v1/mobile/push-token", bytes.NewReader(authBody)))
+	if rr2.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 (past auth, nil DB) for valid PoP push-token, got %d: %s", rr2.Code, rr2.Body.String())
+	}
+
+	// 3. Unauthenticated GET /v1/hitl/hold/{holdRef}/quorum MUST be rejected (401)
+	makeQuorumReq := func() *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "/v1/hitl/hold/hold-99/quorum", nil)
+		rctx := chi.NewRouteContext()
+		rctx.URLParams.Add("holdRef", "hold-99")
+		return req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+	}
+	rr3 := httptest.NewRecorder()
+	HandleQuorumStatus(rr3, makeQuorumReq())
+	if rr3.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated quorum query, got %d: %s", rr3.Code, rr3.Body.String())
+	}
+
+	// 4. Valid device PoP headers pass quorum auth (hits DB==nil -> 503, not 401)
+	qReq := makeQuorumReq()
+	qSig := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte("quorum:hold-99:"+ts)))
+	qReq.Header.Set("X-Device-Pub", pubB64)
+	qReq.Header.Set("X-Device-Timestamp", ts)
+	qReq.Header.Set("X-Device-Signature", qSig)
+	rr4 := httptest.NewRecorder()
+	HandleQuorumStatus(rr4, qReq)
+	if rr4.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 (past auth, nil DB) for valid PoP quorum query, got %d: %s", rr4.Code, rr4.Body.String())
+	}
+
+	// 5. Valid operator secret passes quorum auth (hits DB==nil -> 503, not 401)
+	opReq := makeQuorumReq()
+	opReq.Header.Set("X-Operator-Secret", "test-operator-secret")
+	rr5 := httptest.NewRecorder()
+	HandleQuorumStatus(rr5, opReq)
+	if rr5.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 (past auth, nil DB) for operator quorum query, got %d: %s", rr5.Code, rr5.Body.String())
 	}
 }

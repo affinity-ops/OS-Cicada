@@ -287,3 +287,75 @@ class TestHitlValidateOutboundUrl:
         ok, reason = hitl_worker._validate_outbound_url("https://evil-stripe.com/steal")
         assert ok is False
         assert "not in domain allowlist" in reason
+
+
+# ── M-08: Fail-closed HMAC secret + explicit HTTP timeouts ─────────────────────
+
+
+class TestFailClosedSecretAndTimeouts:
+    """Never sign/dispatch with an empty HMAC secret; always pass an explicit timeout."""
+
+    @pytest.fixture
+    def worker(self):
+        with patch("saga_worker.redis.from_url") as mock_redis:
+            mock_client = MagicMock()
+            mock_redis.return_value = mock_client
+            w = SagaWorker()
+            w.redis = mock_client
+            w.session = MagicMock()
+            return w
+
+    def test_empty_secret_refuses_to_sign(self, worker):
+        import saga_worker
+
+        with patch.object(saga_worker, "WEBHOOK_SECRET", b""):
+            assert worker._execute_webhook("https://api.stripe.com/v1/refund", "t", "a", "r") is False
+        worker.session.post.assert_not_called()
+
+    def test_empty_secret_routes_job_to_dlq_without_dispatch(self, worker):
+        import saga_worker
+
+        worker.redis.sismember.return_value = False
+        job = {
+            "rollback_id": "nosecret-001",
+            "trace_id": "trace",
+            "revert_route": "https://api.stripe.com/v1/refund",
+            "failed_action": "charge",
+        }
+        with patch.object(saga_worker, "WEBHOOK_SECRET", b""):
+            worker._process_job(job)
+
+        worker.session.post.assert_not_called()
+        worker.redis.lpush.assert_called_once()
+        dlq_payload = json.loads(worker.redis.lpush.call_args[0][1])
+        assert dlq_payload["dlq_reason"] == "webhook_secret_not_configured"
+        worker.redis.sadd.assert_not_called()  # must not be marked as processed
+
+    def test_webhook_post_has_explicit_timeout_and_no_redirects(self, worker):
+        import saga_worker
+
+        resp = MagicMock()
+        resp.status_code = 200
+        worker.session.post.return_value = resp
+
+        assert worker._execute_webhook("https://api.stripe.com/v1/refund", "t", "a", "r") is True
+
+        kwargs = worker.session.post.call_args.kwargs
+        assert kwargs["timeout"] == saga_worker.HTTP_TIMEOUT
+        assert all(t and t > 0 for t in kwargs["timeout"])
+        assert kwargs["allow_redirects"] is False
+
+    def test_signature_uses_configured_secret(self, worker):
+        resp = MagicMock()
+        resp.status_code = 200
+        worker.session.post.return_value = resp
+
+        worker._execute_webhook("https://api.stripe.com/v1/refund", "t", "a", "r")
+        kwargs = worker.session.post.call_args.kwargs
+        headers, payload = kwargs["headers"], kwargs["data"]
+        expected = hmac.new(
+            WEBHOOK_SECRET,
+            f"{headers['X-Cicada-Timestamp']}:{headers['X-Cicada-Nonce']}:{payload}".encode(),
+            hashlib.sha256,
+        ).hexdigest()
+        assert hmac.compare_digest(headers["X-Cicada-Signature"], expected)

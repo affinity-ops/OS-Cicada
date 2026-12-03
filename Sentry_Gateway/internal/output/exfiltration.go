@@ -108,14 +108,12 @@ func InspectRequestBody(body []byte, contentType string, targetURL string) Exfil
 		return ExfiltrationResult{}
 	}
 
-	// Skip binary content types — same logic as response inspection.
-	ct := strings.ToLower(contentType)
-	if strings.HasPrefix(ct, "image/") || strings.HasPrefix(ct, "audio/") ||
-		strings.HasPrefix(ct, "video/") || ct == "application/pdf" ||
-		ct == "application/octet-stream" || strings.Contains(ct, "zip") ||
-		strings.Contains(ct, "gzip") {
-		return ExfiltrationResult{}
-	}
+	// Never bypass outbound DLP scanning solely based on client Content-Type
+	// (application/octet-stream, image/*, *gzip*, etc.) — a compromised agent
+	// controls Content-Type and can otherwise exfiltrate plaintext or encoded
+	// secrets by spoofing it (H-07). Credential regexes always run; PII/NER
+	// skips only genuinely verified binary media payloads.
+	verifiedMedia := isVerifiedBinaryMedia(body, contentType)
 
 	bodyStr := string(body)
 	decodedSegments := unwrapEncodedSegments(bodyStr)
@@ -126,26 +124,32 @@ func InspectRequestBody(body []byte, contentType string, targetURL string) Exfil
 	// ── Tier 1: Presidio NER ──────────────────────────────────────────────────
 	// Run NER for contextual PII detection in the request body. Same sidecar
 	// as response inspection — no additional infrastructure required.
-	entities, _ := presidioAnalyze(bodyStr)
-	if len(entities) > 0 {
-		method = "presidio"
-		for _, e := range entities {
-			f := presidioEntityToFinding(e)
-			// Elevate category to "exfiltration" to distinguish from normal PII
-			f.Category = "exfiltration"
-			findings = append(findings, f)
-			risk := severityToRisk(f.Severity)
-			if risk > maxRisk {
-				maxRisk = risk
+	var entities []presidioEntity
+	var presidioRan bool
+	if !verifiedMedia {
+		entities, presidioRan, _ = presidioAnalyze(bodyStr)
+		if len(entities) > 0 {
+			method = "presidio"
+			for _, e := range entities {
+				f := presidioEntityToFinding(e)
+				// Elevate category to "exfiltration" to distinguish from normal PII
+				f.Category = "exfiltration"
+				findings = append(findings, f)
+				risk := severityToRisk(f.Severity)
+				if risk > maxRisk {
+					maxRisk = risk
+				}
 			}
 		}
 	}
 
 	// ── Tier 2: Regex credential detection (raw + decoded encodings) ──────────
-	// Always run credential patterns. PII patterns run only when Presidio is
-	// not configured (same fallback logic as response inspection).
-	presidioRan := len(entities) > 0 || os.Getenv("PRESIDIO_ANALYZER_URL") != ""
+	// Always run credential patterns. PII patterns run whenever Presidio did
+	// not succeed (preserving regex PII fallback when Presidio errors).
 	for _, p := range patterns {
+		if verifiedMedia && p.category == "pii" {
+			continue
+		}
 		if presidioRan && p.category == "pii" {
 			continue
 		}

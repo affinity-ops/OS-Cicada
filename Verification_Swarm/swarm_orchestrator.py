@@ -87,6 +87,16 @@ def judge_node(state: dict) -> dict:
     state["composite_confidence_score"] = round(composite, 4)
     state["verdict"] = "ALLOW" if composite >= CONFIDENCE_THRESHOLD else "BLOCK"
 
+    # FAIL CLOSED: any LLM/BYOK error, timeout or malformed model response in
+    # ANY swarm node means the evaluation is incomplete — never ALLOW.
+    llm_errors = state.get("llm_errors") or []
+    if llm_errors:
+        state["verdict"] = "BLOCK"
+        state.setdefault("reasons", []).append(
+            f"Judge: FAIL-CLOSED — {len(llm_errors)} LLM/BYOK error(s) during verification "
+            f"({'; '.join(str(e)[:120] for e in llm_errors[:3])}). Verdict forced to BLOCK."
+        )
+
     state.setdefault("reasons", []).append(
         f"Judge: Composite={composite:.4f} (threshold={CONFIDENCE_THRESHOLD}) -> {state['verdict']}"
         + (f" [vuln_scanning={'ON' if 'vulnerability_score' in state else 'OFF'}]" if VULN_SCANNING_ENABLED else "")
@@ -150,7 +160,16 @@ def run_verification_cycle(payload: dict, openai_client: OpenAI, llm_model: str 
         "reasons": [],
     }
 
-    result = verification_pipeline.invoke(initial_state)
+    try:
+        result = verification_pipeline.invoke(initial_state)
+    except Exception as e:  # noqa: BLE001 — any pipeline failure must fail closed
+        logger.error(f"Verification pipeline failed — failing closed: {e}")
+        return {
+            "verdict": "BLOCK",
+            "composite_confidence_score": 0.0,
+            "reasons": [f"Swarm pipeline error (fail-closed): {e}"],
+            "scores": {},
+        }
 
     scores = {
         "adversarial": result.get("adversarial_score"),
@@ -164,7 +183,7 @@ def run_verification_cycle(payload: dict, openai_client: OpenAI, llm_model: str 
         scores["vulnerability"] = result.get("vulnerability_score")
 
     output = {
-        "verdict": result.get("verdict", "BLOCK"),
+        "verdict": "ALLOW" if result.get("verdict") == "ALLOW" and not result.get("llm_errors") else "BLOCK",
         "composite_confidence_score": result.get("composite_confidence_score", 0.0),
         "reasons": result.get("reasons", []),
         "scores": scores,

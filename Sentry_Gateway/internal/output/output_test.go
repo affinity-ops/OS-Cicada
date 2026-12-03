@@ -91,8 +91,15 @@ func TestInspect_VolumeLimit(t *testing.T) {
 }
 
 func TestInspect_BinaryContentSkipped(t *testing.T) {
-	// Binary content types must not be pattern-scanned
-	binaryTypes := []string{
+	// Genuine binary PNG payload with no credentials must not block.
+	realPNG := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R', 0x00, 0x00, 0x00, 0x01}
+	resReal := Inspect(realPNG, "image/png", int64(len(realPNG)))
+	if resReal.Block {
+		t.Error("Genuine PNG binary payload without secrets must not block")
+	}
+
+	// Spoofed Content-Type headers carrying plaintext credentials MUST NOT bypass scanning (H-07).
+	spoofedTypes := []string{
 		"image/png",
 		"image/jpeg",
 		"audio/mpeg",
@@ -102,12 +109,23 @@ func TestInspect_BinaryContentSkipped(t *testing.T) {
 		"application/zip",
 		"application/gzip",
 	}
-	body := []byte("sk-abcdefghijklmnopqrstuvwxyz1234567890") // looks like a key
-	for _, ct := range binaryTypes {
-		result := Inspect(body, ct, int64(len(body)))
-		if result.Block {
-			t.Errorf("Binary content-type %q must not trigger pattern scan block", ct)
+	secretBody := []byte("sk-abcdefghijklmnopqrstuvwxyz1234567890")
+	for _, ct := range spoofedTypes {
+		result := Inspect(secretBody, ct, int64(len(secretBody)))
+		if !result.Block {
+			t.Errorf("Spoofed content-type %q carrying API key MUST be scanned and blocked", ct)
 		}
+	}
+}
+
+func TestInspect_PresidioErrorPreservesRegexPIIFallback(t *testing.T) {
+	// Point Presidio at an invalid/unreachable URL so presidioAnalyze fails;
+	// regex PII fallback MUST still detect the SSN (H-07).
+	t.Setenv("PRESIDIO_ANALYZER_URL", "http://127.0.0.1:1")
+	body := []byte(`{"ssn": "123-45-6789"}`)
+	res := Inspect(body, "application/json", int64(len(body)))
+	if !res.Block || len(res.Findings) == 0 {
+		t.Fatalf("expected regex PII fallback to detect SSN when Presidio errors, got %+v", res)
 	}
 }
 

@@ -165,6 +165,139 @@ class EnterpriseSSOControllerTest extends TestCase
         ]);
     }
 
+    public function test_saml_rejects_xxe_doctype_and_entity_declarations(): void
+    {
+        $xxeXml = '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol"><saml:Issuer xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">&xxe;</saml:Issuer></samlp:Response>';
+
+        $response = $this->postJson('/api/v1/enterprise/sso/saml/consume', [
+            'SAMLResponse' => base64_encode($xxeXml),
+        ]);
+
+        $response->assertStatus(400);
+        $response->assertJsonFragment(['error' => 'XML DTD and entity declarations are not permitted.']);
+    }
+
+    public function test_saml_rejects_tampered_nameid_digest_mismatch(): void
+    {
+        $xml = $this->buildSignedSamlResponse(
+            'https://test-idp.cicada.local',
+            'sso-user@cicada.local'
+        );
+
+        // Mutate the NameID AFTER signing — SignedInfo signature stays valid,
+        // but Reference DigestValue MUST fail verification (C-10).
+        $tampered = str_replace('sso-user@cicada.local', 'victim-admin@cicada.local', $xml);
+
+        $response = $this->postJson('/api/v1/enterprise/sso/saml/consume', [
+            'SAMLResponse' => base64_encode($tampered),
+        ]);
+
+        $response->assertStatus(403);
+        $response->assertJsonFragment(['error' => 'SAML signature verification failed.']);
+    }
+
+    public function test_saml_rejects_xml_signature_wrapping_with_second_assertion(): void
+    {
+        $xml = $this->buildSignedSamlResponse(
+            'https://test-idp.cicada.local',
+            'sso-user@cicada.local',
+            signAssertionOnly: true
+        );
+
+        $now   = now()->toIso8601ZuluString();
+        $later = now()->addMinutes(5)->toIso8601ZuluString();
+        $aud   = rtrim((string) config('app.url', 'http://localhost'), '/');
+        $evilAssertion = <<<XML
+  <saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_evil_xsw" Version="2.0" IssueInstant="{$now}">
+    <saml:Issuer>https://test-idp.cicada.local</saml:Issuer>
+    <saml:Subject>
+      <saml:NameID>admin-takeover@cicada.local</saml:NameID>
+    </saml:Subject>
+    <saml:Conditions NotBefore="{$now}" NotOnOrAfter="{$later}">
+      <saml:AudienceRestriction><saml:Audience>{$aud}</saml:Audience></saml:AudienceRestriction>
+    </saml:Conditions>
+  </saml:Assertion>
+XML;
+
+        // Inject an unsigned second assertion before the closing </samlp:Response>
+        $wrapped = str_replace('</samlp:Response>', $evilAssertion . "\n</samlp:Response>", $xml);
+
+        $response = $this->postJson('/api/v1/enterprise/sso/saml/consume', [
+            'SAMLResponse' => base64_encode($wrapped),
+        ]);
+
+        $response->assertStatus(403);
+    }
+
+    public function test_saml_rejects_audience_mismatch(): void
+    {
+        $xml = $this->buildSignedSamlResponse(
+            'https://test-idp.cicada.local',
+            'sso-user@cicada.local',
+            audience: 'https://wrong-sp.example.com'
+        );
+
+        $response = $this->postJson('/api/v1/enterprise/sso/saml/consume', [
+            'SAMLResponse' => base64_encode($xml),
+        ]);
+
+        $response->assertStatus(403);
+        $response->assertJsonFragment(['error' => 'SAML assertion audience mismatch.']);
+    }
+
+    public function test_saml_rejects_expired_assertion(): void
+    {
+        $xml = $this->buildSignedSamlResponse(
+            'https://test-idp.cicada.local',
+            'sso-user@cicada.local',
+            notBefore: now()->subMinutes(15)->toIso8601ZuluString(),
+            notOnOrAfter: now()->subMinutes(5)->toIso8601ZuluString()
+        );
+
+        $response = $this->postJson('/api/v1/enterprise/sso/saml/consume', [
+            'SAMLResponse' => base64_encode($xml),
+        ]);
+
+        $response->assertStatus(403);
+        $response->assertJsonFragment(['error' => 'SAML assertion has expired.']);
+    }
+
+    public function test_saml_rejects_not_yet_valid_assertion(): void
+    {
+        $xml = $this->buildSignedSamlResponse(
+            'https://test-idp.cicada.local',
+            'sso-user@cicada.local',
+            notBefore: now()->addMinutes(10)->toIso8601ZuluString(),
+            notOnOrAfter: now()->addMinutes(20)->toIso8601ZuluString()
+        );
+
+        $response = $this->postJson('/api/v1/enterprise/sso/saml/consume', [
+            'SAMLResponse' => base64_encode($xml),
+        ]);
+
+        $response->assertStatus(403);
+        $response->assertJsonFragment(['error' => 'SAML assertion is not yet valid.']);
+    }
+
+    public function test_saml_rejects_assertion_replay(): void
+    {
+        $xml = $this->buildSignedSamlResponse(
+            'https://test-idp.cicada.local',
+            'sso-user@cicada.local'
+        );
+
+        $first = $this->postJson('/api/v1/enterprise/sso/saml/consume', [
+            'SAMLResponse' => base64_encode($xml),
+        ]);
+        $first->assertStatus(200);
+
+        $replay = $this->postJson('/api/v1/enterprise/sso/saml/consume', [
+            'SAMLResponse' => base64_encode($xml),
+        ]);
+        $replay->assertStatus(403);
+        $replay->assertJsonFragment(['error' => 'SAML assertion replay detected.']);
+    }
+
     // ═══════════════════════════════════════════════════════════════════════
     // CAEP Revocation Tests
     // ═══════════════════════════════════════════════════════════════════════
@@ -248,12 +381,19 @@ class EnterpriseSSOControllerTest extends TestCase
     /**
      * Build a minimal unsigned SAML Response XML.
      */
-    private function buildSamlResponse(string $issuer, string $nameId): string
-    {
+    private function buildSamlResponse(
+        string $issuer,
+        string $nameId,
+        ?string $audience = null,
+        ?string $notBefore = null,
+        ?string $notOnOrAfter = null
+    ): string {
         $id       = '_' . Str::uuid();
         $assertId = '_' . Str::uuid();
         $now      = now()->toIso8601ZuluString();
-        $later    = now()->addMinutes(5)->toIso8601ZuluString();
+        $nb       = $notBefore ?? $now;
+        $noa      = $notOnOrAfter ?? now()->addMinutes(5)->toIso8601ZuluString();
+        $aud      = $audience ?? rtrim((string) config('app.url', 'http://localhost'), '/');
 
         return <<<XML
 <samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol"
@@ -268,45 +408,64 @@ class EnterpriseSSOControllerTest extends TestCase
     <saml:Subject>
       <saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">{$nameId}</saml:NameID>
       <saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
-        <saml:SubjectConfirmationData NotOnOrAfter="{$later}"/>
+        <saml:SubjectConfirmationData NotOnOrAfter="{$noa}"/>
       </saml:SubjectConfirmation>
     </saml:Subject>
-    <saml:Conditions NotBefore="{$now}" NotOnOrAfter="{$later}"/>
+    <saml:Conditions NotBefore="{$nb}" NotOnOrAfter="{$noa}">
+      <saml:AudienceRestriction>
+        <saml:Audience>{$aud}</saml:Audience>
+      </saml:AudienceRestriction>
+    </saml:Conditions>
   </saml:Assertion>
 </samlp:Response>
 XML;
     }
 
     /**
-     * Build a signed SAML Response using the test RSA key.
+     * Build a signed SAML Response (or Assertion) using the test RSA key.
      *
-     * This creates a real enveloped XML Digital Signature using the
-     * self-signed certificate generated in setUp(). The signature is
-     * placed as the first child of the Response element so the controller's
-     * XPath query //ds:Signature finds it.
+     * Produces a real enveloped XML Digital Signature with valid SHA-256
+     * `<ds:DigestValue>` over exclusive-C14N of the referenced element (`URI="#<ID>"`)
+     * and RSA-SHA256 `<ds:SignatureValue>` over exclusive-C14N of `<ds:SignedInfo>`.
      */
-    private function buildSignedSamlResponse(string $issuer, string $nameId): string
-    {
-        $xml = $this->buildSamlResponse($issuer, $nameId);
+    private function buildSignedSamlResponse(
+        string $issuer,
+        string $nameId,
+        ?string $audience = null,
+        ?string $notBefore = null,
+        ?string $notOnOrAfter = null,
+        bool $signAssertionOnly = false
+    ): string {
+        $xml = $this->buildSamlResponse($issuer, $nameId, $audience, $notBefore, $notOnOrAfter);
 
         $dom = new \DOMDocument();
+        $dom->preserveWhiteSpace = true;
+        $dom->formatOutput = false;
         $dom->loadXML($xml);
 
-        // We need to build the Signature element, insert it into the DOM,
-        // then compute the digest and signature over the final canonical form.
+        $xpath = new \DOMXPath($dom);
+        $xpath->registerNamespace('saml', 'urn:oasis:names:tc:SAML:2.0:assertion');
+        $xpath->registerNamespace('samlp', 'urn:oasis:names:tc:SAML:2.0:protocol');
+        $xpath->registerNamespace('ds', 'http://www.w3.org/2000/09/xmldsig#');
 
-        // Step 1: Compute the digest of the entire document (with enveloped-signature transform).
-        // For simplicity, we digest the whole document canonical form.
-        $c14nDoc = $dom->C14N(true, false);
-        $digestValue = base64_encode(hash('sha256', $c14nDoc, true));
+        /** @var \DOMElement $targetElement */
+        $targetElement = $signAssertionOnly
+            ? $xpath->query('./saml:Assertion', $dom->documentElement)->item(0)
+            : $dom->documentElement;
 
-        // Step 2: Build the complete Signature element with the digest
+        $refId = $targetElement->getAttribute('ID');
+
+        // Step 1: Compute exclusive-C14N SHA-256 digest of the target element (before enveloping Signature)
+        $c14nTarget = $targetElement->C14N(true, false);
+        $digestValue = base64_encode(hash('sha256', $c14nTarget, true));
+
+        // Step 2: Build the Signature element referencing URI="#<refId>"
         $signatureXml = <<<SIGXML
 <ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
   <ds:SignedInfo>
     <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
     <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>
-    <ds:Reference URI="">
+    <ds:Reference URI="#{$refId}">
       <ds:Transforms>
         <ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>
         <ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
@@ -319,17 +478,15 @@ XML;
 </ds:Signature>
 SIGXML;
 
-        // Step 3: Insert the Signature into the DOM
+        // Step 3: Insert the Signature as a direct child of the target element
         $sigDom = new \DOMDocument();
         $sigDom->loadXML($signatureXml);
         $sigNode = $dom->importNode($sigDom->documentElement, true);
-        $dom->documentElement->insertBefore($sigNode, $dom->documentElement->firstChild);
+        $targetElement->insertBefore($sigNode, $targetElement->firstChild);
 
-        // Step 4: Now extract the SignedInfo from the live DOM and canonicalize it
-        $xpath = new \DOMXPath($dom);
-        $xpath->registerNamespace('ds', 'http://www.w3.org/2000/09/xmldsig#');
-        $signedInfoNode = $xpath->query('//ds:Signature/ds:SignedInfo')->item(0);
-        $signedInfoCanonical = $signedInfoNode->C14N(false, false);
+        // Step 4: Canonicalize SignedInfo using declared exc-c14n algorithm
+        $signedInfoNode = $xpath->query('./ds:SignedInfo', $sigNode)->item(0);
+        $signedInfoCanonical = $signedInfoNode->C14N(true, false);
 
         // Step 5: Sign the canonical SignedInfo
         $privateKey = openssl_pkey_get_private($this->privateKeyPem);
@@ -337,7 +494,7 @@ SIGXML;
         $signatureValue = base64_encode($signature);
 
         // Step 6: Inject the signature value into the SignatureValue element
-        $sigValueNode = $xpath->query('//ds:Signature/ds:SignatureValue')->item(0);
+        $sigValueNode = $xpath->query('./ds:SignatureValue', $sigNode)->item(0);
         $sigValueNode->textContent = $signatureValue;
 
         return $dom->saveXML();

@@ -15,8 +15,12 @@ export default function Sidebar() {
     { name: 'License Minting', path: '/licenses', icon: 'key' },
   ];
 
-  const handleLogout = () => {
-    document.cookie = 'cicada_master_session=; path=/; max-age=0';
+  const handleLogout = async () => {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Proceed to login even if logout request fails
+    }
     window.location.href = '/login';
   };
 

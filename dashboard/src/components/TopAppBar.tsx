@@ -122,7 +122,7 @@ export const TopAppBar: React.FC = () => {
   // ── Standard alerts polling ──
   useEffect(() => {
     const load = () => {
-      fetch(`${API}/api/v1/alerts`)
+      operatorFetch(`${API}/api/v1/alerts`)
         .then(r => r.json())
         .then(body => { if (body.status === 'success') setAlertData(body.data); })
         .catch(() => {});

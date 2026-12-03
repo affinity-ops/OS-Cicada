@@ -3,6 +3,7 @@
 
 import { useEffect, useState, useCallback } from 'react';
 import Link from 'next/link';
+import { operatorFetch } from '@/lib/operatorFetch';
 
 const CORE_API = process.env.NEXT_PUBLIC_CORE_API_URL || 'http://localhost:8000';
 
@@ -97,7 +98,7 @@ export function AgentProfilePage({ agentId }: { agentId: string }) {
   /* ── Load Biography ── */
   const fetchBiography = useCallback(async () => {
     try {
-      const res = await fetch(`${CORE_API}/api/v1/agents/${agentId}/biography`, {
+      const res = await operatorFetch(`${CORE_API}/api/v1/agents/${agentId}/biography`, {
         headers: { Accept: 'application/json' },
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -122,7 +123,7 @@ export function AgentProfilePage({ agentId }: { agentId: string }) {
     if (!lastEvent) return;
     setLoadingMore(true);
     try {
-      const res = await fetch(`${CORE_API}/api/v1/agents/${agentId}/timeline?cursor=${encodeURIComponent(lastEvent.created_at)}&limit=50`, {
+      const res = await operatorFetch(`${CORE_API}/api/v1/agents/${agentId}/timeline?cursor=${encodeURIComponent(lastEvent.created_at)}&limit=50`, {
         headers: { Accept: 'application/json' },
       });
       const json = await res.json();
@@ -140,7 +141,7 @@ export function AgentProfilePage({ agentId }: { agentId: string }) {
   const quarantineAgent = async () => {
     setActionInProgress('quarantine');
     try {
-      await fetch(`${CORE_API}/api/v1/admin/agents/${agentId}/universal-revoke`, {
+      await operatorFetch(`${CORE_API}/api/v1/admin/agents/${agentId}/universal-revoke`, {
         method: 'POST', headers: { Accept: 'application/json' },
       });
       fetchBiography(); // refresh

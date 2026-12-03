@@ -20,6 +20,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 
 	"os"
 	"os/signal"
@@ -41,6 +42,7 @@ import (
 	"github.com/asai/cicada/sentry/internal/cascade"
 	"github.com/asai/cicada/sentry/internal/chain"
 	"github.com/asai/cicada/sentry/internal/ciba"
+	"github.com/asai/cicada/sentry/internal/dpop"
 	"github.com/asai/cicada/sentry/internal/fcm"
 	"github.com/asai/cicada/sentry/internal/federation"
 	"github.com/asai/cicada/sentry/internal/fga"
@@ -445,25 +447,16 @@ func main() {
 	// ── CORS middleware ───────────────────────────────────────────────────
 	// In production, set CICADA_CORS_ORIGINS to a comma-separated list of
 	// allowed origins (e.g. "https://dashboard.cicada.cloud,https://portal.cicada.cloud").
-	// When empty (local dev), all origins are permitted.
+	// When empty, only same-origin and loopback origins are permitted (no wildcard '*') (M-06).
 	r.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			origin := r.Header.Get("Origin")
-			allowedOrigin := "*"
-			if corsEnv := os.Getenv("CICADA_CORS_ORIGINS"); corsEnv != "" {
-				allowedOrigin = "" // deny by default when configured
-				for _, allowed := range strings.Split(corsEnv, ",") {
-					if strings.TrimSpace(allowed) == origin {
-						allowedOrigin = origin
-						break
-					}
-				}
-			}
-			if allowedOrigin != "" {
-				w.Header().Set("Access-Control-Allow-Origin", allowedOrigin)
+			if origin != "" && isAllowedOrigin(origin, r) {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Add("Vary", "Origin")
 			}
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Cicada-Target-URL, X-Gateway-Secret, X-Cicada-Dry-Run")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, DPoP, X-Cicada-Target-URL, X-Gateway-Secret, X-Cicada-Dry-Run")
 			if r.Method == "OPTIONS" {
 				w.WriteHeader(http.StatusNoContent)
 				return
@@ -553,7 +546,21 @@ func main() {
 		if coreAPI == "" {
 			coreAPI = "http://localhost:8000"
 		}
-		resp, err := http.Get(fmt.Sprintf("%s/api/v1/admin/threat-signals?window=%d", coreAPI, window))
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/api/v1/admin/threat-signals?window=%d", coreAPI, window), nil)
+		if err != nil {
+			return map[string]interface{}{"error": err.Error()}, nil
+		}
+		if opKey := strings.TrimSpace(os.Getenv("OPERATOR_API_KEY")); opKey != "" {
+			req.Header.Set("X-Operator-Key", opKey)
+		} else if opKey := strings.TrimSpace(os.Getenv("CICADA_OPERATOR_KEY")); opKey != "" {
+			req.Header.Set("X-Operator-Key", opKey)
+		}
+		if gwSecret := strings.TrimSpace(os.Getenv("GATEWAY_INTERNAL_KEY")); gwSecret != "" {
+			req.Header.Set("X-Gateway-Secret", gwSecret)
+		} else if gwSecret := strings.TrimSpace(os.Getenv("CICADA_INTERNAL_KEY")); gwSecret != "" {
+			req.Header.Set("X-Gateway-Secret", gwSecret)
+		}
+		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			return map[string]interface{}{"error": err.Error()}, nil
 		}
@@ -1161,13 +1168,44 @@ func loadMTLSConfig(clientCAFile string) *tls.Config {
 	return cfg
 }
 
+// isAllowedOrigin checks whether an Origin header is permitted for CORS and
+// WebSocket upgrades. When CICADA_CORS_ORIGINS is configured, enforces exact
+// allowlist membership. When empty, falls back safely to same-origin or
+// loopback hosts (localhost / 127.0.0.1 / ::1) rather than wildcard '*' (M-06).
+func isAllowedOrigin(origin string, r *http.Request) bool {
+	if corsEnv := strings.TrimSpace(os.Getenv("CICADA_CORS_ORIGINS")); corsEnv != "" {
+		for _, allowed := range strings.Split(corsEnv, ",") {
+			if strings.TrimSpace(allowed) == origin {
+				return true
+			}
+		}
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	// Same-origin match against request Host
+	if r != nil && r.Host != "" && strings.EqualFold(u.Host, r.Host) {
+		return true
+	}
+	// Safe local loopback default
+	host := strings.ToLower(u.Hostname())
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 // Health Check
 // ────────────────────────────────────────────────────────────────────────────
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
 
 	// ── Component health probes ───────────────────────────────────────────
 
@@ -1176,7 +1214,8 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 	redisDetail := "not configured"
 	if queue.Client != nil {
 		if err := queue.Client.Ping(r.Context()).Err(); err != nil {
-			redisDetail = "unreachable: " + err.Error()
+			log.Printf("[HEALTH] Redis ping failed: %v", err)
+			redisDetail = "unreachable"
 		} else {
 			redisOK = true
 			redisDetail = "connected"
@@ -1193,7 +1232,8 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 			postgresOK = true
 			postgresDetail = "connected"
 		} else {
-			postgresDetail = "ping failed: " + err.Error()
+			log.Printf("[HEALTH] PostgreSQL ping failed: %v", err)
+			postgresDetail = "unreachable"
 		}
 	}
 
@@ -1213,7 +1253,8 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 		coreOK = coreResp.StatusCode < 500
 		coreDetail = fmt.Sprintf("HTTP %d", coreResp.StatusCode)
 	} else {
-		coreDetail = "unreachable: " + err.Error()
+		log.Printf("[HEALTH] Core API probe failed: %v", err)
+		coreDetail = "unreachable"
 	}
 
 	// Ed25519 key
@@ -1396,6 +1437,11 @@ func handleAgentRegistration(w http.ResponseWriter, r *http.Request) {
 	// Agent passed sanitizer without escalation. Mint a provisional EVAR.
 	// The agent can call /v1/agent/proxy but will operate in shadow-only mode
 	// until an operator certifies it (sets approval_status = 'certified').
+	if dpopJKT, ok := verifyRequestDPoP(w, r, "", "", "", true); !ok {
+		return
+	} else if dpopJKT != "" {
+		spec.DPoPJKT = dpopJKT
+	}
 
 	token, err := auth.MintEVARToken(spec)
 	if err != nil {
@@ -1560,6 +1606,11 @@ func handleYAMLRegistration(w http.ResponseWriter, r *http.Request) {
 		writeError(w, msg, status)
 		return
 	}
+	if dpopJKT, ok := verifyRequestDPoP(w, r, "", "", "", true); !ok {
+		return
+	} else if dpopJKT != "" {
+		spec.DPoPJKT = dpopJKT
+	}
 	token, err := auth.MintEVARToken(spec)
 	if err != nil {
 		log.Printf("[AUTH ERROR] EVAR minting failed for %s: %v", name, err)
@@ -1602,10 +1653,33 @@ func handleYAMLRegistration(w http.ResponseWriter, r *http.Request) {
 // proxy access.
 // ────────────────────────────────────────────────────────────────────────────
 
+// verifyRequestDPoP enforces RFC 9449 DPoP proof verification whenever the
+// presented token carries `cnf.jkt`, the request uses `Authorization: DPoP`,
+// a `DPoP` header is supplied (when bindOnHeader is true), or
+// `CICADA_ENFORCE_DPOP=true` is configured.
+func verifyRequestDPoP(w http.ResponseWriter, r *http.Request, accessToken, authScheme, boundJKT string, bindOnHeader bool) (string, bool) {
+	proofHdr := r.Header.Get(dpop.HeaderName)
+	required := boundJKT != "" || dpop.IsEnforced() || authScheme == "DPoP" || (bindOnHeader && proofHdr != "")
+	if !required {
+		return "", true
+	}
+	res, err := dpop.VerifyProof(proofHdr, dpop.VerifyOptions{
+		Method:      r.Method,
+		HTU:         dpop.RequestHTU(r),
+		AccessToken: accessToken,
+		ExpectedJKT: boundJKT,
+	})
+	if err != nil {
+		log.Printf("[DPOP] Verification failed for %s %s: %v", r.Method, r.URL.Path, err)
+		writeError(w, fmt.Sprintf(`{"error":"invalid_dpop_proof","message":%q}`, err.Error()), http.StatusUnauthorized)
+		return "", false
+	}
+	return res.JKT, true
+}
+
 func handleAgentSession(w http.ResponseWriter, r *http.Request) {
-	authHeader := r.Header.Get("Authorization")
-	rawEVAR := strings.TrimPrefix(authHeader, "Bearer ")
-	if rawEVAR == "" || rawEVAR == authHeader {
+	rawEVAR, authScheme := dpop.ExtractAuthToken(r)
+	if rawEVAR == "" {
 		writeError(w, `{"error":"missing Authorization header — present your EVAR"}`, http.StatusUnauthorized)
 		return
 	}
@@ -1615,6 +1689,13 @@ func handleAgentSession(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("[SESSION] EVAR verification failed: %v", err)
 		writeError(w, `{"error":"invalid or expired EVAR"}`, http.StatusUnauthorized)
+		return
+	}
+
+	// RFC 9449 DPoP verification and session binding (enforced if EVAR carries
+	// cnf.jkt, DPoP header/scheme is used, or CICADA_ENFORCE_DPOP=true).
+	sessionDPoPJKT, ok := verifyRequestDPoP(w, r, rawEVAR, authScheme, evarPayload.DPoPJKT(), true)
+	if !ok {
 		return
 	}
 
@@ -1693,7 +1774,7 @@ func handleAgentSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sessionToken, err := session.Issue(agentID, tenantID, scopes, hitlEnabled, hitlWebhookURL, userCtx, evarPayload.DataResidencyRegion)
+	sessionToken, err := session.IssueWithDPoP(agentID, tenantID, scopes, hitlEnabled, hitlWebhookURL, userCtx, evarPayload.DataResidencyRegion, sessionDPoPJKT)
 	if err != nil {
 		log.Printf("[SESSION] Token issuance failed for agent %s: %v", agentID, err)
 		writeError(w, `{"error":"session token issuance failed"}`, http.StatusInternalServerError)
@@ -1706,12 +1787,17 @@ func handleAgentSession(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[SESSION] Issued JIT session for agent %s tenant %s (No user context)", agentID, tenantID)
 	}
 
+	tokenType := "Bearer"
+	if sessionDPoPJKT != "" {
+		tokenType = "DPoP"
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(map[string]string{
 		"session_token": sessionToken,
 		"expires_in":    fmt.Sprintf("%d", int(session.SessionTTL().Seconds())),
-		"token_type":    "Bearer",
+		"token_type":    tokenType,
 	})
 }
 
@@ -1801,9 +1887,8 @@ func handleAgentRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	authHeader := r.Header.Get("Authorization")
-	rawToken := strings.TrimPrefix(authHeader, "Bearer ")
-	if rawToken == "" || rawToken == authHeader {
+	rawToken, authScheme := dpop.ExtractAuthToken(r)
+	if rawToken == "" {
 		writeError(w, `{"error":"missing Authorization header"}`, http.StatusUnauthorized)
 		return
 	}
@@ -1816,6 +1901,7 @@ func handleAgentRequest(w http.ResponseWriter, r *http.Request) {
 	var hitlWebhookURL string
 	var idJagUserContext *auth.UserContext
 	var agentRegion string
+	var tokenDPoPJKT string
 	_ = hitlWebhookURL // CIBA replaced direct webhook calls; kept for session/EVAR compat
 
 	if sessionClaims, err := session.Verify(rawToken); err == nil {
@@ -1826,6 +1912,7 @@ func handleAgentRequest(w http.ResponseWriter, r *http.Request) {
 		hitlWebhookURL = sessionClaims.HITLWebhookURL
 		idJagUserContext = sessionClaims.UserContext
 		agentRegion = sessionClaims.DataResidencyRegion
+		tokenDPoPJKT = sessionClaims.DPoPJKT()
 	} else {
 		evarPayload, verifyErr := auth.VerifyEVARToken(rawToken)
 		if verifyErr != nil {
@@ -1836,6 +1923,7 @@ func handleAgentRequest(w http.ResponseWriter, r *http.Request) {
 		agentID = evarPayload.AgentID
 		tenantID = evarPayload.Issuer
 		agentRegion = evarPayload.DataResidencyRegion
+		tokenDPoPJKT = evarPayload.DPoPJKT()
 		if tenantID == "cicada-cocoon-lab" || tenantID == "" {
 			// Resolve the actual tenant UUID from the agents table.
 			var resolvedTenant string
@@ -1859,6 +1947,12 @@ func handleAgentRequest(w http.ResponseWriter, r *http.Request) {
 			hitlRequired = agentInfo.HITLEnabled
 			hitlWebhookURL = agentInfo.HITLWebhookURL
 		}
+	}
+
+	// RFC 9449 DPoP verification (strictly enforced if token carries cnf.jkt,
+	// DPoP scheme/header is presented, or CICADA_ENFORCE_DPOP=true).
+	if _, ok := verifyRequestDPoP(w, r, rawToken, authScheme, tokenDPoPJKT, true); !ok {
+		return
 	}
 
 	// ── V09: Token-IP correlation log (fire-and-forget) ───────────────────────
@@ -2707,9 +2801,9 @@ func handleAgentRequest(w http.ResponseWriter, r *http.Request) {
 
 				log.Printf("[CIBA] APPROVED by %s: agent=%s trace=%s payload_hash=%s",
 					cibaResult.RespondedBy, agentID, traceID, cibaResult.PayloadHash)
-				// Operator explicitly approved this action — clear session taint.
+				// Operator explicitly approved this action — clear ONLY this
+				// session's taint scope (not unrelated sessions for agentID) (M-10).
 				taint.ClearTaint(r.Context(), taintScopeKey)
-				taint.ClearTaint(r.Context(), agentID)
 				edgeLedger.AppendRecord(ledger.EventRecord{
 					HumanContext: humanContextJSON,
 					EventID:      fmt.Sprintf("evt-%d", time.Now().UnixNano()), TraceID: traceID,
@@ -3058,18 +3152,6 @@ func handleAgentRequest(w http.ResponseWriter, r *http.Request) {
 	outReq.Header.Set("X-Cicada-Trace-ID", traceID)
 	outReq.Header.Set("X-Cicada-Agent-ID", agentID)
 
-	// Pre-flight: block if Content-Length declares a response we would reject
-	// before even reading the body (avoids buffering a large response to reject it).
-	// Returns 413 (Payload Too Large) rather than 403 so the caller can distinguish
-	// a size rejection from a policy denial and handle it appropriately.
-	if declared := outReq.ContentLength; output.ShouldBlockOnContentLength(declared) {
-		limit := output.MaxReadBytes() - 1
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusRequestEntityTooLarge)
-		fmt.Fprintf(w, `{"error":"upstream response too large","detail":"declared Content-Length exceeds the %d KB limit; increase RESPONSE_MAX_BYTES to allow larger responses"}`, limit/1024)
-		return
-	}
-
 	resp, err := proxyClient.Do(outReq)
 	if err != nil {
 		log.Printf("[PROXY] Upstream unreachable for agent %s → %s: %v", agentID, targetURL, err)
@@ -3078,9 +3160,17 @@ func handleAgentRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
-	// Read up to MaxReadBytes (default 512 KB, configurable via RESPONSE_MAX_BYTES).
-	// Adding one byte over the limit means Inspect() will see a body that exceeds
-	// the threshold and block it — we never silently truncate and pass a partial body.
+	// Pre-flight: reject oversized upstream responses before buffering (M-10).
+	if output.ShouldBlockOnContentLength(resp.ContentLength) {
+		limit := output.MaxReadBytes() - 1
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		fmt.Fprintf(w, `{"error":"upstream response too large","detail":"declared Content-Length exceeds the %d KB limit; increase RESPONSE_MAX_BYTES to allow larger responses"}`, limit/1024)
+		return
+	}
+
+	// Read up to MaxReadBytes (default 512 KB + 1 byte) — strictly bounds
+	// chunked / unknown ContentLength (< 0) responses so memory cannot be exhausted (M-10).
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, output.MaxReadBytes()))
 	if err != nil {
 		writeError(w, `{"error":"failed to read upstream response"}`, http.StatusBadGateway)
@@ -3088,10 +3178,13 @@ func handleAgentRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// ── 12. Output inspection (response controls) ─────────────────────────────
-	// Scan the response body before returning it to the agent. This closes the
-	// output-controls gap: we inspect what comes BACK from target APIs, not just
-	// what the agent is trying to DO.
-	inspectResult := output.Inspect(respBody, resp.Header.Get("Content-Type"), resp.ContentLength)
+	// Scan the response body before returning it to the agent. Pass actual read
+	// length when ContentLength < 0 (chunked transfer encoding).
+	effectiveRespLen := resp.ContentLength
+	if effectiveRespLen < int64(len(respBody)) {
+		effectiveRespLen = int64(len(respBody))
+	}
+	inspectResult := output.Inspect(respBody, resp.Header.Get("Content-Type"), effectiveRespLen)
 	if inspectResult.Block {
 		summary := output.FindingsSummary(inspectResult.Findings)
 		log.Printf("[OUTPUT] Response blocked for agent %s trace %s: %s", agentID, traceID, summary)
@@ -3210,6 +3303,11 @@ func handleGhostProxy(w http.ResponseWriter, r *http.Request, agentID, traceID s
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if gwSecret := strings.TrimSpace(os.Getenv("GATEWAY_INTERNAL_KEY")); gwSecret != "" {
+		req.Header.Set("X-Gateway-Secret", gwSecret)
+	} else if gwSecret := strings.TrimSpace(os.Getenv("CICADA_INTERNAL_KEY")); gwSecret != "" {
+		req.Header.Set("X-Gateway-Secret", gwSecret)
+	}
 
 	resp, err := proxyClient.Do(req)
 	if err != nil {
@@ -3616,7 +3714,10 @@ type MCPToolCall struct {
 
 func handleMCPExecution(w http.ResponseWriter, r *http.Request) {
 	// IP boundary protection
-	remoteIP := strings.Split(r.RemoteAddr, ":")[0]
+	remoteIP, _, splitErr := net.SplitHostPort(r.RemoteAddr)
+	if splitErr != nil || remoteIP == "" {
+		remoteIP = r.RemoteAddr
+	}
 	allowedIPs := map[string]bool{"127.0.0.1": true, "::1": true}
 
 	// Allow additional IPs from env
@@ -3650,10 +3751,9 @@ func handleMCPExecution(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	mcpCallerAgent := r.Header.Get("X-Cicada-Agent-ID")
-	if mcpCallerAgent == "" {
-		mcpCallerAgent = "aegis-mcp-caller"
-	}
+	// Pin caller identity to the authenticated Aegis principal; do not allow
+	// untrusted X-Cicada-Agent-ID header to override it (H-09).
+	const mcpCallerAgent = "aegis-mcp-caller"
 	mcpTools, mcpToolsErr := agentcache.GetTools(r.Context(), mcpCallerAgent)
 	mcpResolvedTool, mcpPrereqMap, mcpScopeMap := agentcache.ResolveToolForRequest(
 		mcpTools,
@@ -3667,11 +3767,11 @@ func handleMCPExecution(w http.ResponseWriter, r *http.Request) {
 	}
 	mcpPipeRes := pipeline.Evaluate(r.Context(), pipeline.Request{
 		AgentID:         mcpCallerAgent,
-		TenantID:        r.Header.Get("X-Cicada-Tenant-ID"),
+		TenantID:        "",
 		HTTPMethod:      r.Method,
 		TargetURL:       r.Header.Get("X-Cicada-Target-URL"),
 		Body:            string(mcpBodyBytes),
-		Provenance:      r.Header.Get("X-Cicada-Content-Provenance"),
+		Provenance:      sanitizeClientProvenance(r),
 		ToolID:          mcpResolvedTool,
 		PrerequisiteMap: mcpPrereqMap,
 		LedgerCheckFn: func(reqTool string) bool {
@@ -3685,6 +3785,12 @@ func handleMCPExecution(w http.ResponseWriter, r *http.Request) {
 	})
 	if !mcpPipeRes.Admitted {
 		writeError(w, fmt.Sprintf(`{"error":%q,"reason":%q}`, mcpPipeRes.BlockedBy, mcpPipeRes.BlockReason), http.StatusForbidden)
+		return
+	}
+	// Honor ForceCIBA on legacy /v1/aegis/mcp/execute (fail closed) (H-09)
+	if mcpPipeRes.ForceCIBA {
+		log.Printf("[MCP] Legacy MCP execution blocked — CIBA human approval required for tool %s: %s", call.ToolName, mcpPipeRes.ForceCIBAReason)
+		writeError(w, fmt.Sprintf(`{"error":"ciba_approval_required","reason":%q}`, mcpPipeRes.ForceCIBAReason), http.StatusForbidden)
 		return
 	}
 	if mcpResolvedTool != "" {
@@ -3794,18 +3900,12 @@ var upgrader = websocket.Upgrader{
 	ReadBufferSize:  1024,
 	WriteBufferSize: 1024,
 	CheckOrigin: func(r *http.Request) bool {
-		// In production, validate against CICADA_CORS_ORIGINS env var
-		origins := os.Getenv("CICADA_CORS_ORIGINS")
-		if origins == "" {
-			return true // Dev mode only
-		}
 		origin := r.Header.Get("Origin")
-		for _, allowed := range strings.Split(origins, ",") {
-			if strings.TrimSpace(allowed) == origin {
-				return true
-			}
+		if origin == "" {
+			// Non-browser WebSocket clients do not send Origin.
+			return true
 		}
-		return false
+		return isAllowedOrigin(origin, r)
 	},
 }
 
@@ -3933,18 +4033,18 @@ func handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// ── Token verification ────────────────────────────────────────────────────
-	authHeader := r.Header.Get("Authorization")
-	rawToken := strings.TrimPrefix(authHeader, "Bearer ")
-	if rawToken == "" || rawToken == authHeader {
+	rawToken, authScheme := dpop.ExtractAuthToken(r)
+	if rawToken == "" {
 		writeError(w, `{"error":"missing Authorization header — present your EVAR or session token"}`, http.StatusUnauthorized)
 		return
 	}
 
-	var agentID, tenantID, agentRegion string
+	var agentID, tenantID, agentRegion, tokenDPoPJKT string
 	if sessionClaims, err := session.Verify(rawToken); err == nil {
 		agentID = sessionClaims.AgentID
 		tenantID = sessionClaims.TenantID
 		agentRegion = sessionClaims.DataResidencyRegion
+		tokenDPoPJKT = sessionClaims.DPoPJKT()
 	} else {
 		evarPayload, verifyErr := auth.VerifyEVARToken(rawToken)
 		if verifyErr != nil {
@@ -3955,6 +4055,7 @@ func handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		agentID = evarPayload.AgentID
 		tenantID = evarPayload.Issuer
 		agentRegion = evarPayload.DataResidencyRegion
+		tokenDPoPJKT = evarPayload.DPoPJKT()
 		if tenantID == "cicada-cocoon-lab" || tenantID == "" {
 			// Resolve the actual tenant UUID from the agents table.
 			var resolvedTenant string
@@ -3967,6 +4068,10 @@ func handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 				log.Printf("[WARN] Could not resolve tenant for agent %s — using dev workspace UUID", agentID)
 			}
 		}
+	}
+
+	if _, ok := verifyRequestDPoP(w, r, rawToken, authScheme, tokenDPoPJKT, true); !ok {
+		return
 	}
 
 	// ── 0.5 Data Residency Enforcement ─────────────────────────────────────────
@@ -4079,6 +4184,26 @@ func handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		writeError(w, fmt.Sprintf(`{"error":%q,"reason":%q}`, llmPipeRes.BlockedBy, llmPipeRes.BlockReason), http.StatusForbidden)
 		return
 	}
+	// Honor ForceCIBA on /v1/llm/proxy (H-09) — never silently bypass CIBA escalation.
+	if llmPipeRes.ForceCIBA {
+		boundHash := ciba.ComputePayloadHash(r.Method, targetURL, bodyBytes)
+		cibaRes := ciba.Authorize(r.Context(), ciba.Request{
+			TraceID:       traceID,
+			AgentID:       agentID,
+			TenantID:      tenantID,
+			ActionSummary: fmt.Sprintf("LLM proxy %s %s", r.Method, targetURL),
+			TargetURL:     targetURL,
+			PayloadHash:   boundHash,
+			RiskScore:     llmPipeRes.RiskScore,
+			RiskReason:    llmPipeRes.ForceCIBAReason,
+		})
+		if !cibaRes.Approved || !ciba.VerifyPayloadHash(cibaRes.PayloadHash, r.Method, targetURL, bodyBytes) {
+			log.Printf("[LLMPROXY] CIBA required and not approved for agent %s trace %s: %s (%s)",
+				agentID, traceID, llmPipeRes.ForceCIBAReason, cibaRes.Status)
+			writeError(w, fmt.Sprintf(`{"error":"ciba_approval_required","reason":%q}`, llmPipeRes.ForceCIBAReason), http.StatusForbidden)
+			return
+		}
+	}
 
 	// ── Detect provider and extract context window ────────────────────────────
 	provider := llmproxy.DetectProvider(targetURL)
@@ -4107,26 +4232,37 @@ func handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 		// a document, a tool result) that has been included in the context and
 		// contains instructions designed to hijack the model's behaviour.
 		for _, msg := range messages {
-			if strings.EqualFold(msg.Role, "tool") || strings.EqualFold(msg.Role, "function") {
+			if msg.HasToolResult || strings.EqualFold(msg.Role, "tool") || strings.EqualFold(msg.Role, "function") {
+				taint.MarkTainted(r.Context(), taintScopeKey, "llm_context:tool_result", "LLM context includes external tool/function output")
 				taint.MarkTainted(r.Context(), agentID, "llm_context:role="+msg.Role, "LLM context includes external tool/function output")
 			}
-			injResult := injection.Scan(msg.Content, msg.Role)
+			// Treat messages carrying Anthropic tool_result blocks as untrusted tool
+			// output even when their outer role is "user" (H-09).
+			scanRole := msg.Role
+			if msg.HasToolResult {
+				scanRole = "tool"
+			}
+			injResult := injection.Scan(msg.Content, scanRole)
 			if injResult.Block {
 				summary := injection.Summary(injResult.Findings)
 				log.Printf("[INJECTION] LLM message blocked for agent %s role=%s trace %s: %s",
 					agentID, msg.Role, traceID, summary)
-				edgeLedger.AppendRecord(ledger.EventRecord{
-		HumanContext: "",
-					EventID: fmt.Sprintf("evt-%d", time.Now().UnixNano()), TraceID: traceID,
-					TenantID: tenantID, AgentID: agentID, ActionClass: "llm_proxy",
-					Decision: "deny", ReasonCodes: []string{"prompt_injection_in_context"}, RiskScore: injResult.Score,
-					Model: llmModel,
-				})
+				if edgeLedger != nil {
+					edgeLedger.AppendRecord(ledger.EventRecord{
+						HumanContext: "",
+						EventID:      fmt.Sprintf("evt-%d", time.Now().UnixNano()), TraceID: traceID,
+						TenantID: tenantID, AgentID: agentID, ActionClass: "llm_proxy",
+						Decision: "deny", ReasonCodes: []string{"prompt_injection_in_context"}, RiskScore: injResult.Score,
+						Model: llmModel,
+					})
+				}
 				go output.EmitThreatAlert(
 					"prompt_injection", "high", tenantID, agentID, "",
 					fmt.Sprintf("Prompt injection detected in LLM context (%s): %s", msg.Role, summary),
 					"Review application code that feeds untrusted user input into LLM context without sanitization.", traceID, nil,
 				)
+				w.Header().Set("X-Cicada-Memory-Action", "flush")
+				w.Header().Set("X-Cicada-Flush-Reason", "prompt_injection_detected")
 				writeError(w, fmt.Sprintf(`{"error":"prompt injection detected in LLM context","findings":"%s"}`, summary), http.StatusForbidden)
 				return
 			}
@@ -4210,10 +4346,14 @@ func handleLLMProxy(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else if extractErr != nil {
-		// Extraction failure is non-fatal. Unknown providers or malformed payloads
-		// should still be proxied — we log the issue and continue without inspection.
+		// Fail closed for known LLM providers (OpenAI/Anthropic) so malformed
+		// payloads or unexpected system shapes cannot bypass context inspection (H-09).
 		log.Printf("[LLMPROXY] Context extraction failed for agent %s provider %s: %v",
 			agentID, llmproxy.ProviderName(provider), extractErr)
+		if provider != llmproxy.ProviderUnknown && len(bodyBytes) > 0 {
+			writeError(w, `{"error":"malformed_llm_payload","message":"failed to parse LLM context window"}`, http.StatusBadRequest)
+			return
+		}
 	}
 
 	// ── Ghost mode: return plausible fake LLM response ────────────────────────

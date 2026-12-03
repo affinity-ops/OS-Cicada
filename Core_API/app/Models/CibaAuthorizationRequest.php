@@ -26,12 +26,19 @@ class CibaAuthorizationRequest extends Model
         'action_summary',
         'target_url',
         'payload_preview',
+        'hold_payload_hash',
+        'signature_ed25519',
+        'ed25519_pub',
         'risk_score',
         'risk_reason',
         'status',
         'expires_at',
-        'device_id',
         'responded_by',
-        'responded_at'
+        'responded_at',
+    ];
+
+    protected $casts = [
+        'expires_at'   => 'datetime',
+        'responded_at' => 'datetime',
     ];
 }

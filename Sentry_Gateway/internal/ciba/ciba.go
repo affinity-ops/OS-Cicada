@@ -123,6 +123,15 @@ func VerifyPayloadHash(boundHash, method, targetURL string, body []byte) bool {
 	return subtle.ConstantTimeCompare([]byte(boundHash), []byte(actual)) == 1
 }
 
+// gatewayInternalSecret returns the shared secret used to authenticate
+// internal Gateway -> Core API CIBA calls (M-10).
+func gatewayInternalSecret() string {
+	if s := strings.TrimSpace(os.Getenv("CICADA_INTERNAL_KEY")); s != "" {
+		return s
+	}
+	return strings.TrimSpace(os.Getenv("GATEWAY_INTERNAL_KEY"))
+}
+
 // Authorize initiates a CIBA flow and blocks until the owner responds or the
 // timeout expires. This replaces the old humanWebhook() call in hitl.go.
 //
@@ -132,6 +141,7 @@ func Authorize(ctx context.Context, req Request) Result {
 	coreAPI := coreAPIURL()
 	timeout := cibaTimeout()
 	pollInterval := cibaPollInterval()
+	gatewaySecret := gatewayInternalSecret()
 
 	if req.TimeoutSeconds <= 0 {
 		req.TimeoutSeconds = int(timeout.Seconds())
@@ -149,6 +159,9 @@ func Authorize(ctx context.Context, req Request) Result {
 		return Result{Approved: false, Status: "error", Err: fmt.Errorf("failed to build CIBA create request: %w", err)}
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	if gatewaySecret != "" {
+		httpReq.Header.Set("X-Gateway-Secret", gatewaySecret)
+	}
 
 	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Do(httpReq)
@@ -177,7 +190,13 @@ func Authorize(ctx context.Context, req Request) Result {
 		case <-time.After(pollInterval):
 		}
 
-		pollReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, pollURL, nil)
+		pollReq, err := http.NewRequestWithContext(ctx, http.MethodGet, pollURL, nil)
+		if err != nil {
+			return Result{Approved: false, Status: "error", Err: err}
+		}
+		if gatewaySecret != "" {
+			pollReq.Header.Set("X-Gateway-Secret", gatewaySecret)
+		}
 		pollResp, err := client.Do(pollReq)
 		if err != nil {
 			log.Printf("[CIBA] Poll error for trace=%s: %v", req.TraceID, err)

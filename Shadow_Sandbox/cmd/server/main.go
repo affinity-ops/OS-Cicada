@@ -21,6 +21,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"io"
 	"log"
@@ -43,14 +45,84 @@ func main() {
 	}
 	log.Printf("[SANDBOX] database ready")
 
+	if gatewayInternalKey() == "" && !devModeEnabled() {
+		log.Printf("[SANDBOX] WARNING: GATEWAY_INTERNAL_KEY is not set and CICADA_DEV_MODE is not 'true' — " +
+			"execution endpoints will reject ALL requests (fail closed)")
+	}
+
+	mux := newMux()
+
+	srv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	log.Printf("[SANDBOX] listening on :%s", port)
+	if err := srv.ListenAndServe(); err != nil {
+		log.Fatalf("[SANDBOX] server error: %v", err)
+	}
+}
+
+// newMux wires the HTTP routes. /health stays open for container probes;
+// every execution/inspection endpoint requires the shared gateway secret.
+func newMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", handleHealth)
-	mux.HandleFunc("/sandbox/proxy", handleProxy)
-	mux.HandleFunc("/sandbox/events", handleEvents)
+	mux.HandleFunc("/sandbox/proxy", requireGatewaySecret(handleProxy))
+	mux.HandleFunc("/sandbox/events", requireGatewaySecret(handleEvents))
+	return mux
+}
 
-	log.Printf("[SANDBOX] listening on :%s", port)
-	if err := http.ListenAndServe(":"+port, mux); err != nil {
-		log.Fatalf("[SANDBOX] server error: %v", err)
+// gatewayInternalKey returns the shared secret the Sentry Gateway must present
+// in X-Gateway-Secret. GATEWAY_INTERNAL_KEY is canonical; CICADA_INTERNAL_KEY
+// is accepted for backward compatibility with existing fleet configs.
+func gatewayInternalKey() string {
+	if k := os.Getenv("GATEWAY_INTERNAL_KEY"); k != "" {
+		return k
+	}
+	return os.Getenv("CICADA_INTERNAL_KEY")
+}
+
+// devModeEnabled is true ONLY when CICADA_DEV_MODE is explicitly "true".
+func devModeEnabled() bool {
+	return os.Getenv("CICADA_DEV_MODE") == "true"
+}
+
+// secretsEqual compares two secrets in constant time (digest first so the
+// comparison does not leak the length of the expected key).
+func secretsEqual(provided, expected string) bool {
+	a := sha256.Sum256([]byte(provided))
+	b := sha256.Sum256([]byte(expected))
+	return subtle.ConstantTimeCompare(a[:], b[:]) == 1
+}
+
+// requireGatewaySecret enforces X-Gateway-Secret == GATEWAY_INTERNAL_KEY.
+//
+//   - Key configured  → header must match (constant-time) or 401.
+//   - Key NOT set     → allowed ONLY in explicit dev mode (CICADA_DEV_MODE=true);
+//     otherwise 503 (fail closed).
+func requireGatewaySecret(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		expected := gatewayInternalKey()
+		if expected == "" {
+			if devModeEnabled() {
+				next(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			http.Error(w, `{"error":"sandbox auth not configured"}`, http.StatusServiceUnavailable)
+			return
+		}
+		provided := r.Header.Get("X-Gateway-Secret")
+		if provided == "" || !secretsEqual(provided, expected) {
+			w.Header().Set("Content-Type", "application/json")
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
 	}
 }
 
@@ -146,6 +218,10 @@ func handleProxy(w http.ResponseWriter, r *http.Request) {
 // dashboard. This is internal-only — the container does not expose this
 // to the public internet.
 func handleEvents(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+		return
+	}
 	events, err := store.Recent(100)
 	if err != nil {
 		http.Error(w, `{"error":"database error"}`, http.StatusInternalServerError)
@@ -192,7 +268,7 @@ func reportToGossip(agentID, tenantID, traceID string, result analyzer.Result) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	// The gateway's /v1/sandbox/report requires the shared internal key.
-	if key := os.Getenv("CICADA_INTERNAL_KEY"); key != "" {
+	if key := gatewayInternalKey(); key != "" {
 		req.Header.Set("X-Gateway-Secret", key)
 	}
 

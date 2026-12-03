@@ -45,21 +45,29 @@ func TestInspectRequestBody_ContainsPEMKey(t *testing.T) {
 	}
 }
 
-func TestInspectRequestBody_BinarySkipped(t *testing.T) {
+func TestInspectRequestBody_SpoofedContentTypeNotSkipped(t *testing.T) {
+	// Client-controlled Content-Type MUST NOT bypass outbound exfiltration scanning (H-07).
 	body := []byte("sk-abcdefghijklmnopqrstuvwxyz1234567890")
-	binaryTypes := []string{
+	spoofedTypes := []string{
 		"image/png",
 		"audio/mpeg",
 		"video/mp4",
 		"application/pdf",
 		"application/octet-stream",
 		"application/zip",
+		"application/gzip",
 	}
-	for _, ct := range binaryTypes {
+	for _, ct := range spoofedTypes {
 		result := InspectRequestBody(body, ct, "https://example.com")
-		if result.Risk {
-			t.Errorf("binary content type %q should not be scanned", ct)
+		if !result.Risk {
+			t.Errorf("spoofed content type %q carrying secret MUST be scanned and flagged", ct)
 		}
+	}
+
+	// Genuine binary PNG without credentials passes cleanly.
+	realPNG := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R'}
+	if res := InspectRequestBody(realPNG, "image/png", "https://example.com"); res.Risk {
+		t.Error("genuine PNG without credentials should not flag risk")
 	}
 }
 

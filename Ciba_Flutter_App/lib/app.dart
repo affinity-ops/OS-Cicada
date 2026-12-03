@@ -58,7 +58,14 @@ class _AegisAppState extends State<AegisApp> {
       _dioClient.setDeviceFingerprint(pubKey);
 
       final gatewayUrl = await _storage.read(AppConstants.keyGatewayUrl) ?? AppConstants.gatewayBaseUrl;
-      _dioClient.setBaseUrl(gatewayUrl);
+      final pinnedGatewayPk = await _storage.read(AppConstants.keyPinnedGatewayPubKey);
+      _dioClient.setPinnedGatewayPubKey(pinnedGatewayPk);
+      try {
+        _dioClient.setBaseUrl(gatewayUrl);
+      } on FormatException {
+        // Stored gateway URL is no longer permitted (e.g. cleartext HTTP in release).
+        await _storage.delete(AppConstants.keyPairedStatus);
+      }
 
       await PushService.initialize(storage: _storage, dioClient: _dioClient);
     } else {

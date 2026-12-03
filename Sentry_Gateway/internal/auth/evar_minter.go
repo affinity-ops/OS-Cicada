@@ -9,6 +9,12 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
+// ConfirmationClaim represents the RFC 7800 / RFC 9449 `cnf` JWT claim for
+// sender-constrained DPoP key binding.
+type ConfirmationClaim struct {
+	JKT string `json:"jkt,omitempty"`
+}
+
 // AgentSpecification represents the parsed payload mapped from /v1/agents/submit
 type AgentSpecification struct {
 	AgentID                 string            `json:"agent_id"`
@@ -20,8 +26,12 @@ type AgentSpecification struct {
 	// TenantID is optional. When provided, it is embedded as the JWT issuer so
 	// the Gateway can correctly attribute ledger entries to the right tenant.
 	// When omitted the Gateway falls back to "cicada-cocoon-lab".
-	TenantID string `json:"tenant_id,omitempty"`
+	TenantID            string `json:"tenant_id,omitempty"`
 	DataResidencyRegion string `json:"data_residency_region,omitempty"`
+	// DPoPJKT is set server-side ONLY after verifying an RFC 9449 DPoP proof
+	// header. Excluded from JSON decoding (`json:"-"`) so callers cannot inject
+	// an unproven key thumbprint in the request body.
+	DPoPJKT string `json:"-"`
 }
 
 // MintEVARToken cryptographically ties the Agent specifications into an immutable Ed25519 JWT signature
@@ -36,7 +46,7 @@ func MintEVARToken(spec AgentSpecification) (string, error) {
 		issuer = "cicada-cocoon-lab"
 	}
 
-	token := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{
+	claims := jwt.MapClaims{
 		"type":                      "evar",
 		"sub":                       spec.AgentID,
 		"hash":                      spec.CodeHash,
@@ -47,7 +57,12 @@ func MintEVARToken(spec AgentSpecification) (string, error) {
 		"iss":                       issuer,
 		"iat":                       time.Now().Unix(),
 		"exp":                       expiryTime.Unix(),
-	})
+	}
+	if spec.DPoPJKT != "" {
+		claims["cnf"] = map[string]string{"jkt": spec.DPoPJKT}
+	}
+
+	token := jwt.NewWithClaims(jwt.SigningMethodEdDSA, claims)
 
 	// Execute Remote Hardware Signing using the native GlobalSentryPrivateKey structure
 	// Fail closed instantly if private key hasn't been instantiated

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import 'dart:convert';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:aegis_ciba_companion/core/crypto/ed25519_service.dart';
 import 'package:aegis_ciba_companion/core/crypto/ml_dsa_service.dart';
@@ -195,48 +196,114 @@ void main() {
   });
 
   // ─────────────────────────────────────────────────────────────────────────────
-  // MlDsaService — graceful degradation
+  // MlDsaService — fail-closed PQC enforcement (H-04)
   // ─────────────────────────────────────────────────────────────────────────────
-  group('MlDsaService — PQC graceful degradation', () {
-    test('isAvailable returns false (no native liboqs bindings)', () {
+  group('MlDsaService — fail-closed when native liboqs unavailable', () {
+    setUp(() {
+      TestWidgetsFlutterBinding.ensureInitialized();
+    });
+
+    test('isAvailable returns false before init and without keys', () {
       expect(mlDsa.isAvailable, isFalse);
+      expect(mlDsa.isNativeAvailable, isFalse);
     });
 
-    test('sign returns empty string', () async {
-      final sig = await mlDsa.sign('any payload');
-      expect(sig, isEmpty);
+    test('sign fails closed with MlDsaUnavailableException (never emits stub)', () async {
+      await expectLater(
+        () => mlDsa.sign('any payload'),
+        throwsA(isA<MlDsaUnavailableException>().having(
+          (e) => e,
+          'extends StateError',
+          isA<StateError>(),
+        )),
+      );
     });
 
-    test('getPublicKeyBase64 returns empty string', () {
+    test('sign after failed init fails closed (never emits STUB_ML_DSA65_SIGNATURE)', () async {
+      await mlDsa.init();
+      expect(mlDsa.isAvailable, isFalse);
+      await expectLater(
+        () => mlDsa.sign('any payload'),
+        throwsA(isA<MlDsaUnavailableException>()),
+      );
+    });
+
+    test('getPublicKeyBase64 returns empty string when no key loaded', () {
       expect(mlDsa.getPublicKeyBase64(), isEmpty);
     });
 
-    test('loadFromStorage returns false', () async {
+    test('loadFromStorage returns false when no keys persisted', () async {
       final loaded = await mlDsa.loadFromStorage(storage);
       expect(loaded, isFalse);
     });
 
-    test('generateAndStore is a no-op (does not throw)', () async {
-      // Must not throw even though it does nothing
-      await mlDsa.generateAndStore(storage);
+    test('generateAndStore fails closed when native liboqs unavailable', () async {
+      await expectLater(
+        () => mlDsa.generateAndStore(storage),
+        throwsA(isA<MlDsaUnavailableException>()),
+      );
 
-      // No keys should have been written to storage
       final secret = await storage.read('aegis_ml_dsa65_secret');
       final pub = await storage.read('aegis_ml_dsa65_public');
       expect(secret, isNull);
       expect(pub, isNull);
     });
 
+    test('explicit test fallback returns empty string and never stub string', () async {
+      final testFallbackService = MlDsaService(allowTestFallback: true);
+      await testFallbackService.init();
+      await testFallbackService.generateAndStore(storage);
+      final sig = await testFallbackService.sign('any payload');
+      expect(sig, isEmpty);
+      expect(sig, isNot(contains('STUB')));
+    });
+
     test('multiple calls to init are safe (idempotent)', () async {
       await mlDsa.init();
-      await mlDsa.init(); // Second call must not throw
+      await mlDsa.init();
       expect(mlDsa.isAvailable, isFalse);
     });
 
     test('dispose is safe to call', () {
-      // Must not throw
       mlDsa.dispose();
-      mlDsa.dispose(); // Double dispose must not throw either
+      mlDsa.dispose();
+    });
+
+    test('succeeds end-to-end when native channel reports isAvailable=true', () async {
+      const mockChannel = MethodChannel('com.cicada.aegis/post_quantum_test');
+      final fakePub = Uint8List.fromList(List<int>.filled(1952, 0xAB));
+      final fakeSec = Uint8List.fromList(List<int>.filled(4032, 0xCD));
+      final fakeSig = Uint8List.fromList(List<int>.filled(3309, 0xEF));
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(mockChannel, (call) async {
+        switch (call.method) {
+          case 'isAvailable':
+            return true;
+          case 'generateMlDsa65KeyPair':
+            return {'public_key': fakePub, 'secret_key': fakeSec};
+          case 'signMlDsa65':
+            return fakeSig;
+          default:
+            throw MissingPluginException();
+        }
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(mockChannel, null);
+      });
+
+      final nativeService = MlDsaService(channel: mockChannel);
+      await nativeService.init();
+      expect(nativeService.isNativeAvailable, isTrue);
+
+      await nativeService.generateAndStore(storage);
+      expect(nativeService.isAvailable, isTrue);
+      expect(base64Decode(nativeService.getPublicKeyBase64()).length, equals(1952));
+
+      final sigB64 = await nativeService.sign('hold-payload');
+      expect(base64Decode(sigB64).length, equals(3309));
+      expect(sigB64, isNot(equals('STUB_ML_DSA65_SIGNATURE')));
     });
   });
 
@@ -244,8 +311,7 @@ void main() {
   // MlDsaService — integration with Ed25519 (dual signing pattern)
   // ─────────────────────────────────────────────────────────────────────────────
   group('MlDsaService + Ed25519 — dual signing pattern', () {
-    test('decision payload produces valid Ed25519 sig + empty PQC sig', () async {
-      // This mirrors what DecisionBloc._executeDecision does
+    test('decision payload produces valid Ed25519 sig and fails closed when PQC unavailable', () async {
       await ed25519.generateAndStore(storage);
 
       final holdRef = 'hold-test-001';
@@ -262,7 +328,6 @@ void main() {
       ]);
 
       final ed25519Sig = await ed25519.sign(signingPayload);
-      final mldsaSig = await mlDsa.sign(signingPayload);
       final pubKey = await ed25519.getPublicKeyBase64();
 
       // Ed25519 signature is valid
@@ -270,11 +335,11 @@ void main() {
       final isValid = await ed25519.verify(signingPayload, ed25519Sig, pubKey);
       expect(isValid, isTrue);
 
-      // ML-DSA-65 sig is empty (PQC unavailable)
-      expect(mldsaSig, isEmpty,
-          reason: 'When liboqs is not bundled, ML-DSA-65 must return empty '
-              'string. The Gateway accepts this when PQC enforcement is '
-              'not strictly mandated.');
+      // ML-DSA-65 fails closed when native liboqs is unavailable
+      await expectLater(
+        () => mlDsa.sign(signingPayload),
+        throwsA(isA<MlDsaUnavailableException>()),
+      );
     });
 
     test('dual signing payload format matches Gateway expectations', () async {

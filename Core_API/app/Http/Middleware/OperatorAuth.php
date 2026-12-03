@@ -12,14 +12,11 @@ use Illuminate\Support\Facades\Log;
 /**
  * Operator Authentication Middleware
  *
- * Protects all operator/admin API routes. Supports two authentication methods:
+ * Protects all operator/admin API routes via a pre-shared key:
+ *   X-Operator-Key header matched in constant time against OPERATOR_API_KEY.
  *
- *   1. Pre-shared key: X-Operator-Key header matched against OPERATOR_API_KEY env var.
- *      Set the same key in the Dashboard's NEXT_PUBLIC_OPERATOR_KEY env var.
- *
- *   2. No key configured: requests pass through ONLY when APP_ENV is local or
- *      testing (so a fresh clone works). In any other environment the route
- *      returns 503 — admin routes never run unauthenticated in a deployment.
+ * Always fails closed (HTTP 503) if OPERATOR_API_KEY is unset or empty,
+ * including in local and testing environments.
  *
  * Usage in routes:
  *   Route::middleware('operator.auth')->group(function () { ... });
@@ -28,19 +25,18 @@ class OperatorAuth
 {
     public function handle(Request $request, Closure $next)
     {
-        $expectedKey = env('OPERATOR_API_KEY');
+        $expectedKey = config('services.operator.api_key');
+        if ($expectedKey === null) {
+            $expectedKey = env('OPERATOR_API_KEY');
+        }
 
-        // ── No key configured ─────────────────────────────────────────────
-        // Previously this allowed ALL requests in every environment, leaving
-        // quarantine, universal-revoke and other admin routes open in any
-        // deployment that forgot the key. Now it only passes through in
-        // local/testing, and fails closed everywhere else.
-        if (!$expectedKey || $expectedKey === '') {
-            if (app()->environment(['local', 'testing'])) {
-                Log::warning('OperatorAuth: OPERATOR_API_KEY not set — admin routes open because APP_ENV=' . app()->environment() . '. Set OPERATOR_API_KEY before deploying.');
-                return $next($request);
-            }
-            Log::error('OperatorAuth: OPERATOR_API_KEY not set outside local/testing — refusing admin request.');
+        // ── Fail closed when OPERATOR_API_KEY is unset or empty ───────────
+        // Never bypass authentication in any environment (including local/testing).
+        if (!is_string($expectedKey) || trim($expectedKey) === '') {
+            Log::error('OperatorAuth: OPERATOR_API_KEY is not configured — refusing admin request.', [
+                'env'  => app()->environment(),
+                'path' => $request->path(),
+            ]);
             return response()->json([
                 'status'  => 'error',
                 'message' => 'Operator authentication is not configured on this server (OPERATOR_API_KEY).',
@@ -50,7 +46,7 @@ class OperatorAuth
         // ── Enforcement mode: key is configured → validate ────────────────
         $providedKey = $request->header('X-Operator-Key');
 
-        if (!$providedKey) {
+        if (!is_string($providedKey) || $providedKey === '') {
             return response()->json([
                 'status'  => 'error',
                 'message' => 'Operator authentication required. Provide X-Operator-Key header.',

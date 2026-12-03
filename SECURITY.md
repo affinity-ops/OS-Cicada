@@ -25,7 +25,7 @@ Report suspected vulnerabilities privately using either of the following channel
 
 To help us triage and remediate quickly, please include as much of the following as practical:
 
-- Affected component(s) and file path(s) (e.g., `Sentry_Gateway/`, `pkg/pqc/`, `Ciba_Flutter_App/`, `Core_API/`)
+- Affected component(s) and file path(s) (e.g., `Sentry_Gateway/`, `Sentry_Gateway/pkg/pqc/`, `Ciba_Flutter_App/`, `Core_API/`)
 - Commit SHA or release tag (e.g., `v1.0.5`)
 - Description of the issue and potential security impact
 - Minimal reproduction steps, test case, or proof-of-concept (if available)
@@ -44,7 +44,7 @@ We commit to the following response targets for valid private security reports:
 
 In-scope security areas include (but are not limited to):
 
-- Cryptographic and Post-Quantum Cryptography (PQC) implementations (`pkg/pqc`, `liboqs` JNI/C bridges in `Ciba_Flutter_App`)
+- Cryptographic and Post-Quantum Cryptography (PQC) implementations (`Sentry_Gateway/pkg/pqc/`, `liboqs` JNI/C bridges in `Ciba_Flutter_App`)
 - Authentication, CIBA / HITL decision signing, and session/key management
 - Policy enforcement, taint tracking, deobfuscation, and gateway bypasses (`Sentry_Gateway`)
 - Memory safety, input validation, and FFI/JNI boundary hardening

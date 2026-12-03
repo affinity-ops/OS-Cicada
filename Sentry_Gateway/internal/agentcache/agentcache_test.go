@@ -210,6 +210,26 @@ func TestResolveToolForRequest_ExplicitURLPatternBinding(t *testing.T) {
 	if spoofedHostID != "" {
 		t.Fatalf("expected empty toolID when client claims tool against non-matching URLPattern host, got %q", spoofedHostID)
 	}
+
+	// 4. Path traversal and encoded dotdot must be canonicalized before pattern matching (H-06)
+	travID, _, _ := ResolveToolForRequest(tools, "", "https://api.stripe.com/v1/invoices/%2e%2e/admin/secrets", "GET")
+	if travID != "" {
+		t.Fatalf("expected traversal URL to fail URLPattern matching, got %q", travID)
+	}
+	doubleEncID, _, _ := ResolveToolForRequest(tools, "", "https://api.stripe.com/v1/invoices/%252e%252e/admin", "GET")
+	if doubleEncID != "" {
+		t.Fatalf("expected double-encoded traversal URL to fail URLPattern matching, got %q", doubleEncID)
+	}
+
+	// 5. Non-default port must not match default-port URLPattern, while default :443 matches
+	portMismatchID, _, _ := ResolveToolForRequest(tools, "", "https://api.stripe.com:8443/v1/invoices/in_123", "GET")
+	if portMismatchID != "" {
+		t.Fatalf("expected non-default port to fail URLPattern matching, got %q", portMismatchID)
+	}
+	defaultPortID, _, _ := ResolveToolForRequest(tools, "", "https://api.stripe.com:443/v1/invoices/in_123", "GET")
+	if defaultPortID != "billing:read_invoice" {
+		t.Fatalf("expected default port 443 to match billing:read_invoice, got %q", defaultPortID)
+	}
 }
 
 

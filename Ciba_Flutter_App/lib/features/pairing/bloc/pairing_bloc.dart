@@ -40,24 +40,27 @@ class PairingError extends PairingState {
 /// Structured pairing challenge extracted from a QR code.
 ///
 /// The QR payload is compact JSON with a Gateway Ed25519 signature:
-/// {"v":1,"tid":"...","n":"...","exp":...,"gw":"http://192.168.x.x:8080","sig":"..."}
+/// {"v":1,"tid":"...","n":"...","exp":...,"gw":"https://gateway.example.com","pk":"...","sig":"..."}
 ///
 /// Security properties:
 ///   - sig prevents tampering (any modification invalidates the signature)
-///   - exp prevents replay (5-minute window)
+///   - exp prevents replay (5-minute window, bounded max horizon)
 ///   - tid binds the challenge to a specific tenant
-///   - gw tells the device where to connect (no hardcoded IPs in the app)
-class _PairingChallenge {
+///   - gw must be HTTPS (http:// permitted only in debug mode for loopback)
+///   - pk is pinned on first trust (TOFU) and enforced on subsequent pairings
+class PairingChallenge {
   final String tenantId;
   final String nonce;
   final int expiry;
   final String gatewayUrl;
+  final String gatewayPublicKey;
 
-  _PairingChallenge({
+  PairingChallenge({
     required this.tenantId,
     required this.nonce,
     required this.expiry,
     required this.gatewayUrl,
+    required this.gatewayPublicKey,
   });
 }
 
@@ -68,6 +71,11 @@ class PairingBloc extends Cubit<PairingState> {
   final MlDsaService mlDsaService;
   final SecureStorage secureStorage;
   final DioClient dioClient;
+  final bool _allowDebugLoopback;
+  final String? _configuredGatewayPin;
+  final DioClient Function(String baseUrl) _clientFactory;
+
+  static const Duration _maxQrExpiryHorizon = Duration(hours: 1);
 
   PairingBloc({
     required this.ed25519Service,
@@ -75,25 +83,39 @@ class PairingBloc extends Cubit<PairingState> {
     required this.mlDsaService,
     required this.secureStorage,
     required this.dioClient,
-  }) : super(PairingInitial());
+    bool allowDebugLoopback = kDebugMode,
+    String? pinnedGatewayPubKey,
+    DioClient Function(String baseUrl)? clientFactory,
+  })  : _allowDebugLoopback = allowDebugLoopback,
+        _configuredGatewayPin = pinnedGatewayPubKey,
+        _clientFactory = clientFactory ??
+            ((url) => DioClient(
+                  baseUrl: url,
+                  allowDebugLoopback: allowDebugLoopback,
+                )),
+        super(PairingInitial());
 
   /// Guard flag to prevent double-tap race conditions.
   /// mobile_scanner can fire onDetect twice in rapid succession;
   /// this ensures only the first call proceeds.
   bool _pairingInProgress = false;
 
-  /// Purges ALL stored credentials from SecureStorage.
+  /// Purges stored device credentials from SecureStorage.
   ///
-  /// Called BEFORE generating new keys (to prevent stale key caching)
-  /// and when the Gateway reports a revoked/suspended status.
-  /// Prevents stale-credential re-pairing loops.
-  Future<void> resetPairingState() async {
+  /// Preserves [AppConstants.keyPinnedGatewayPubKey] by default so re-pairing
+  /// cannot silently swap the trusted gateway public key. Pass
+  /// [clearPinnedGatewayKey: true] only on explicit operator unpair/revocation.
+  Future<void> resetPairingState({bool clearPinnedGatewayKey = false}) async {
     await secureStorage.delete(AppConstants.keyPairedStatus);
     await secureStorage.delete(AppConstants.keyGatewayUrl);
     await secureStorage.delete(AppConstants.keyTenantId);
     await secureStorage.delete(AppConstants.keyPairedAt);
     await secureStorage.delete(AppConstants.keyLastKeyRotation);
     await secureStorage.delete(AppConstants.keyPushToken);
+    if (clearPinnedGatewayKey) {
+      await secureStorage.delete(AppConstants.keyPinnedGatewayPubKey);
+      dioClient.setPinnedGatewayPubKey(null);
+    }
     // Purge Ed25519 key material
     await secureStorage.delete(AppConstants.keyEd25519Seed);
     await secureStorage.delete(AppConstants.keyEd25519Public);
@@ -105,81 +127,169 @@ class PairingBloc extends Cubit<PairingState> {
     await secureStorage.delete('aegis_ml_dsa65_public');
   }
 
-  /// Parse and verify a structured signed JSON QR payload.
-  ///
-  /// The public key is embedded in the QR payload ('pk' field) — no network
-  /// call is needed before the handshake. The app can verify the signature
-  /// and parse the challenge entirely offline, then connect to the gateway
-  /// URL only for the handshake POST. This works anywhere in the world.
-  Future<_PairingChallenge> _parseAndVerifyQr(String qrCode) async {
+  /// Parse, validate, pin-check, and verify a structured signed JSON QR payload.
+  @visibleForTesting
+  Future<PairingChallenge> parseAndVerifyQr(String qrCode) async {
     final trimmed = qrCode.trim();
+    if (trimmed.isEmpty) {
+      throw const FormatException('QR payload is empty.');
+    }
 
-    Map<String, dynamic> payload;
+    final dynamic decoded;
     try {
-      payload = jsonDecode(trimmed) as Map<String, dynamic>;
+      decoded = jsonDecode(trimmed);
     } catch (e) {
-      throw Exception('QR is not valid JSON. $e');
+      throw FormatException('QR is not valid JSON: $e');
     }
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('QR payload must be a JSON object.');
+    }
+    final payload = decoded;
 
-    final v   = payload['v'];
-    final tid = payload['tid'] as String?;
-    final n   = payload['n']   as String?;
+    final v = payload['v'];
+    final tid = payload['tid'];
+    final n = payload['n'];
     final exp = payload['exp'];
-    final gw  = payload['gw']  as String?;
-    final sig = payload['sig'] as String?;
-    final pk  = payload['pk']  as String?;
+    final gw = payload['gw'];
+    final sig = payload['sig'];
+    final pk = payload['pk'];
 
-    if (v == null || tid == null || n == null || exp == null ||
-        sig == null || gw == null || pk == null) {
-      throw Exception('Missing required fields in QR payload: v=$v, tid=$tid, n=$n, exp=$exp, gw=$gw, sig=$sig, pk=$pk');
+    if (v is! int || v != 1) {
+      throw FormatException('Unsupported or invalid QR version: $v');
+    }
+    if (tid is! String ||
+        tid.trim().isEmpty ||
+        tid.length > 128 ||
+        RegExp(r'[\s\x00-\x1F\x7F]').hasMatch(tid)) {
+      throw const FormatException('Invalid or missing tenant ID (tid) in QR payload.');
+    }
+    if (n is! String || n.trim().isEmpty) {
+      throw const FormatException('Missing challenge nonce (n) in QR payload.');
+    }
+    final Uint8List nonceBytes;
+    try {
+      nonceBytes = base64Decode(n);
+    } catch (_) {
+      throw const FormatException('Invalid base64 encoding for challenge nonce (n).');
+    }
+    if (nonceBytes.length < 16 || nonceBytes.length > 128) {
+      throw FormatException(
+        'Invalid challenge nonce length (${nonceBytes.length} bytes; expected 16..128).',
+      );
     }
 
-    // Verify the signature using the public key embedded in the QR.
-    // Canonical JSON must match the key ordering used by the gateway.
+    if (exp is! int || exp <= 0) {
+      throw FormatException('Invalid expiry timestamp (exp): $exp');
+    }
+    final now = DateTime.now();
+    final expiryTime = DateTime.fromMillisecondsSinceEpoch(exp * 1000);
+    if (now.isAfter(expiryTime)) {
+      throw FormatException('QR code expired at $expiryTime.');
+    }
+    if (expiryTime.isAfter(now.add(_maxQrExpiryHorizon))) {
+      throw const FormatException('QR code expiry exceeds maximum allowed lifetime.');
+    }
+
+    if (gw is! String || gw.trim().isEmpty) {
+      throw const FormatException('Missing gateway URL (gw) in QR payload.');
+    }
+    final validatedGw = validateGatewayUrl(
+      gw,
+      allowDebugLoopback: _allowDebugLoopback,
+    );
+
+    if (pk is! String || pk.trim().isEmpty) {
+      throw const FormatException('Missing gateway public key (pk) in QR payload.');
+    }
+    final Uint8List pkBytes;
+    try {
+      pkBytes = base64Decode(pk.trim());
+    } catch (_) {
+      throw const FormatException('Invalid base64 encoding for gateway public key (pk).');
+    }
+    if (pkBytes.length != 32) {
+      throw FormatException(
+        'Invalid gateway public key length (${pkBytes.length} bytes; expected 32).',
+      );
+    }
+
+    if (sig is! String || sig.trim().isEmpty) {
+      throw const FormatException('Missing QR signature (sig).');
+    }
+    final Uint8List sigBytes;
+    try {
+      sigBytes = base64Decode(sig.trim());
+    } catch (_) {
+      throw const FormatException('Invalid base64 encoding for QR signature (sig).');
+    }
+    if (sigBytes.length != 64) {
+      throw FormatException(
+        'Invalid QR signature length (${sigBytes.length} bytes; expected 64).',
+      );
+    }
+
+    // ── Pinning check: reject mismatched gateway public keys ─────────────
+    final compileTimePin =
+        (_configuredGatewayPin ?? AppConstants.pinnedGatewayPubKey).trim();
+    if (compileTimePin.isNotEmpty &&
+        !constantTimePubKeyEquals(pk, compileTimePin)) {
+      throw StateError(
+        'Gateway public key mismatch: QR key does not match configured gateway pin.',
+      );
+    }
+
+    final persistedPin =
+        (await secureStorage.read(AppConstants.keyPinnedGatewayPubKey))?.trim();
+    if (persistedPin != null &&
+        persistedPin.isNotEmpty &&
+        !constantTimePubKeyEquals(pk, persistedPin)) {
+      throw StateError(
+        'Gateway public key mismatch: QR key does not match previously pinned gateway key. '
+        'Revoke this device explicitly before pairing with a different gateway.',
+      );
+    }
+
+    // Verify against the pinned key if one exists, otherwise TOFU key (pk).
+    final verificationKey = compileTimePin.isNotEmpty
+        ? compileTimePin
+        : (persistedPin != null && persistedPin.isNotEmpty ? persistedPin : pk.trim());
+
+    // Canonical JSON must match the key ordering signed by the gateway.
     final canonical = jsonEncode({
       'exp': exp,
-      'gw':  gw,
-      'n':   n,
+      'gw': gw,
+      'n': n,
       'tid': tid,
-      'v':   v,
+      'v': v,
     });
 
-    final verified = await ed25519Service.verify(canonical, sig, pk);
+    final verified = await ed25519Service.verify(canonical, sig.trim(), verificationKey);
     if (!verified) {
-      throw Exception('Signature verification failed! Canonical payload was: $canonical');
+      throw const FormatException('QR signature verification failed.');
     }
 
-    final expInt = exp is int ? exp : int.tryParse(exp.toString());
-    if (expInt == null) {
-      throw Exception('Invalid expiry format: $exp');
-    }
-
-    final expiryTime = DateTime.fromMillisecondsSinceEpoch(expInt * 1000);
-    if (DateTime.now().isAfter(expiryTime)) {
-      throw Exception('QR code expired at $expiryTime (Current time: ${DateTime.now()})');
-    }
-
-    return _PairingChallenge(
+    return PairingChallenge(
       tenantId: tid,
       nonce: n,
-      expiry: expInt,
-      gatewayUrl: gw,
+      expiry: exp,
+      gatewayUrl: validatedGw,
+      gatewayPublicKey: pk.trim(),
     );
   }
 
   /// Execute the QR handshake with the Sentry Gateway.
   ///
-  /// QR payload: {"v":1,"tid":"...","n":"...","exp":...,"gw":"...","sig":"..."}
+  /// QR payload: {"v":1,"tid":"...","n":"...","exp":...,"gw":"https://...","pk":"...","sig":"..."}
   ///
   /// The device:
-  ///   1. Reads the Gateway URL from the QR's gw field
-  ///   2. Fetches the Gateway's public key from gw/v1/gateway/pubkey
-  ///   3. Verifies the Gateway's signature on the QR payload
-  ///   4. Checks the challenge hasn't expired
-  ///   5. Generates a new Ed25519 keypair in Secure Enclave
+  ///   1. Strictly validates QR fields and enforces HTTPS (except debug loopback)
+  ///   2. Rejects mismatched gateway keys if a pinned gateway key already exists
+  ///   3. Verifies the Gateway's Ed25519 signature over canonical QR fields
+  ///   4. Verifies the remote TLS gateway's `/v1/gateway/pubkey` matches `pk`
+  ///   5. Generates new Ed25519, X25519, and ML-DSA-65 keypairs
   ///   6. Signs the nonce with its new private key (proves key possession)
-  ///   7. Sends public key + signature to Gateway
-  ///   8. Gateway verifies and binds device to tenant
+  ///   7. Sends public keys + signature to Gateway
+  ///   8. Persists pairing state AND pins gateway `pk` on first trust
   Future<void> pairWithGateway(String qrCode) async {
     // ── Guard: prevent double-tap from mobile_scanner ──────────────────
     if (_pairingInProgress) {
@@ -191,32 +301,44 @@ class PairingBloc extends Cubit<PairingState> {
     try {
       // ── Parse and verify the signed QR payload ──────────────────────────
       emit(PairingProcessing('Verifying QR payload...'));
-      
-      _PairingChallenge challenge;
+
+      PairingChallenge challenge;
       try {
-        challenge = await _parseAndVerifyQr(qrCode);
+        challenge = await parseAndVerifyQr(qrCode);
       } catch (e) {
         emit(PairingError(
           'QR Verification Failed:\n$e\n\n'
-          'Ensure your phone is on the same WiFi network as the Gateway. '
+          'Ensure the Gateway uses HTTPS and matches your pinned gateway key. '
           'Generate a new QR code from the Developer Portal and scan '
           'within 5 minutes.',
         ));
         return;
       }
 
+      // ── Verify TLS gateway serves the same Ed25519 public key ───────────
+      emit(PairingProcessing('Verifying gateway identity...'));
+      final client = _clientFactory(challenge.gatewayUrl);
+      client.setPinnedGatewayPubKey(challenge.gatewayPublicKey);
+      final remoteKeyMatches =
+          await client.verifyRemoteGatewayKey(challenge.gatewayPublicKey);
+      if (!remoteKeyMatches) {
+        emit(PairingError(
+          'Gateway Identity Mismatch:\n'
+          'The gateway at ${challenge.gatewayUrl} did not return the expected '
+          'Ed25519 public key. Aborting pairing.',
+        ));
+        return;
+      }
+
       // ── Purge stale credentials BEFORE generating new keys ───────────
-      // Prevents the infinite loop where old revoked keys persist in
-      // SecureStorage and cause heartbeat failures on restart.
+      // Preserves pinned gateway key so re-pairing cannot silently switch keys.
       emit(PairingProcessing('Clearing previous credentials...'));
       await resetPairingState();
 
       // ── Generate key pairs (classical + PQC) ──────────────────────────
       emit(PairingProcessing('Generating cryptographic key pairs...'));
-      // Classical keys (always generated)
       await ed25519Service.generateAndStore(secureStorage);
       await x25519Service.generateAndStore(secureStorage);
-      // Post-quantum keys (generated if liboqs is available)
       debugPrint('[PAIR] PQC state before generateAndStore: nativeAvailable=${mlDsaService.isNativeAvailable}');
       await mlDsaService.generateAndStore(secureStorage);
       debugPrint('[PAIR] PQC state after generateAndStore: isAvailable=${mlDsaService.isAvailable}, nativeAvailable=${mlDsaService.isNativeAvailable}');
@@ -229,25 +351,17 @@ class PairingBloc extends Cubit<PairingState> {
       debugPrint('[PAIR] mlDsaPub length: ${mlDsaPub.length}');
 
       // ── Sign the nonce ─────────────────────────────────────────────────
-      // The device signs ONLY the nonce to prove possession of the private
-      // key corresponding to the public key being registered.
       emit(PairingProcessing('Signing challenge nonce...'));
       final signature = await ed25519Service.sign(challenge.nonce);
 
       // ── Send handshake to gateway ──────────────────────────────────────
-      // The Gateway URL comes from the QR payload's gw field.
-      // The app is dumb — it connects to whatever URL the QR tells it.
       emit(PairingProcessing('Authenticating with gateway...'));
-      final client = DioClient(baseUrl: challenge.gatewayUrl);
       final pqcDiag = 'native=${mlDsaService.isNativeAvailable},avail=${mlDsaService.isAvailable},pubLen=${mlDsaPub.length}';
       final response = await client.post(
         AppConstants.handshakeEndpoint,
         data: {
           'ed25519_pub': ed25519Pub,
           'x25519_pub': x25519Pub,
-          // PQC public keys — omitted (empty) if liboqs not available.
-          // The Gateway's HandshakeRequest struct has these as omitempty,
-          // so they're safe to send as empty strings.
           'ml_dsa65_pub': mlDsaPub,
           'ml_kem768_pub': '',
           'nonce': challenge.nonce,
@@ -257,20 +371,21 @@ class PairingBloc extends Cubit<PairingState> {
       );
 
       if (response.statusCode == 201 || response.statusCode == 200) {
-        // ── Persist pairing data ───────────────────────────────────────
+        // ── Persist pairing data + pin trusted gateway public key ────────
         await secureStorage.write(AppConstants.keyPairedStatus, 'true');
         await secureStorage.write(
             AppConstants.keyGatewayUrl, challenge.gatewayUrl);
+        await secureStorage.write(
+            AppConstants.keyPinnedGatewayPubKey, challenge.gatewayPublicKey);
         await secureStorage.write(AppConstants.keyTenantId, challenge.tenantId);
         await secureStorage.write(
           AppConstants.keyPairedAt,
           DateTime.now().toUtc().toIso8601String(),
         );
 
-        // Set device fingerprint and gateway URL on the shared client
-        // so all subsequent API calls (heartbeats, hold fetches) use the
-        // real Gateway LAN IP — not the default localhost.
+        // Configure shared client with verified gateway URL, pin, and fingerprint.
         dioClient.setDeviceFingerprint(ed25519Pub);
+        dioClient.setPinnedGatewayPubKey(challenge.gatewayPublicKey);
         dioClient.setBaseUrl(challenge.gatewayUrl);
 
         // ── Register FCM push token with gateway ──────────────────────

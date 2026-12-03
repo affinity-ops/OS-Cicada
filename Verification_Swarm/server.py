@@ -19,13 +19,15 @@ import logging
 import os
 import json
 import traceback
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 from typing import Optional
 
 from byok_provider import get_tenant_openai_client
+from fail_closed import authorize, extract_credentials, sanitize_swarm_result
 from swarm_orchestrator import run_verification_cycle
 from swarm_rate_limiter import SwarmRateLimiter, SwarmRateLimitExceeded
 
@@ -33,6 +35,33 @@ logger = logging.getLogger("SwarmServer")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - [%(name)s] %(message)s")
 
 DEFAULT_MODEL = os.environ.get("CICADA_DEFAULT_LLM_MODEL", "gpt-4o-mini")
+
+# Hard wall-clock cap for one full swarm run. A timeout FAILS CLOSED (BLOCK).
+VERIFY_TIMEOUT_SECONDS = float(os.environ.get("CICADA_SWARM_VERIFY_TIMEOUT", "180"))
+_swarm_executor = ThreadPoolExecutor(
+    max_workers=int(os.environ.get("CICADA_SWARM_MAX_WORKERS", "8")),
+    thread_name_prefix="swarm-verify",
+)
+
+
+# ── Authentication ───────────────────────────────────────────────────────────
+
+def require_service_auth(
+    x_gateway_secret: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+) -> None:
+    """
+    FastAPI dependency: require X-Gateway-Secret or `Authorization: Bearer <secret>`
+    (constant-time compare). FAILS CLOSED when no secret is configured, unless
+    CICADA_DEV_MODE=true is set explicitly.
+    """
+    status = authorize(extract_credentials(x_gateway_secret, authorization))
+    if status == 200:
+        return
+    if status == 503:
+        logger.error("Swarm auth secret not configured and CICADA_DEV_MODE != true — rejecting request")
+        raise HTTPException(status_code=503, detail="Swarm authentication not configured")
+    raise HTTPException(status_code=401, detail="Unauthorized")
 
 
 @asynccontextmanager
@@ -83,6 +112,17 @@ class VerificationResponse(BaseModel):
     scores: dict = Field(default_factory=dict, description="Per-agent scores")
 
 
+def fail_closed_response(reason: str) -> "VerificationResponse":
+    """Uniform FAIL-CLOSED result: never ALLOW when verification could not complete."""
+    return VerificationResponse(
+        verdict="BLOCK",
+        composite_confidence_score=0.0,
+        trust_tier="unverified",
+        reasons=["⛔ VERIFICATION FAILED CLOSED", reason],
+        scores={},
+    )
+
+
 def score_to_trust_tier(score: float) -> str:
     """Map a composite confidence score to a trust tier."""
     if score >= 0.80:
@@ -100,7 +140,7 @@ def health():
     return {"status": "ok", "service": "verification_swarm"}
 
 
-@app.get("/rate-limits/{tenant_id}")
+@app.get("/rate-limits/{tenant_id}", dependencies=[Depends(require_service_auth)])
 def get_rate_limits(tenant_id: str):
     """
     Returns the current swarm rate limiter state for a tenant.
@@ -111,7 +151,7 @@ def get_rate_limits(tenant_id: str):
         "data": SwarmRateLimiter.get_tenant_status(tenant_id),
     }
 
-@app.post("/verify", response_model=VerificationResponse)
+@app.post("/verify", response_model=VerificationResponse, dependencies=[Depends(require_service_auth)])
 def verify_agent(req: VerificationRequest):
     """
     Run the full multi-agent verification swarm against a registered agent.
@@ -246,25 +286,36 @@ def verify_agent(req: VerificationRequest):
         model = req.llm_model or DEFAULT_MODEL
 
         # BYOK: Use the tenant's own API key. Cicada never pays.
-        try:
-            client = get_tenant_openai_client(req.tenant_id)
-        except Exception as e:
-            logger.warning(f"BYOK unavailable for tenant {req.tenant_id}: {e}. Running deterministic-only verification.")
-            client = None
+        # FAIL CLOSED: if the tenant's key cannot be resolved we do NOT fall
+        # back to a deterministic ALLOW — the swarm could not run.
+        if not rate_limit_exceeded:
+            try:
+                client = get_tenant_openai_client(req.tenant_id)
+            except Exception as e:
+                logger.error(f"BYOK unavailable for tenant {req.tenant_id}: {e}. Failing closed.")
+                return fail_closed_response(
+                    "Tenant BYOK LLM client unavailable — agent cannot be certified without the swarm review."
+                )
 
         # ── TRACKED EXECUTION — rate limiter wraps the LLM call lifecycle ────
-        if rate_limit_exceeded or not client:
-            # Deterministic fallback used if BYOK is unavailable OR if budget exhausted and fail_open is selected.
-            if rate_limit_exceeded:
-                logger.warning(f"Running deterministic fallback for tenant {req.tenant_id} due to rate limit fail_open")
+        if rate_limit_exceeded:
+            # Explicit operator policy (budget_exhaustion_fallback=fail_open): deterministic
+            # rule-based review only. Still passes through sanitize_swarm_result below.
+            logger.warning(f"Running deterministic fallback for tenant {req.tenant_id} due to rate limit fail_open")
             result = run_deterministic_verification(payload)
         else:
-            with SwarmRateLimiter.track(req.tenant_id):
-                result = run_verification_cycle(payload=payload, openai_client=client, llm_model=model)
+            def _run_swarm():
+                with SwarmRateLimiter.track(req.tenant_id):
+                    return run_verification_cycle(payload=payload, openai_client=client, llm_model=model)
 
-        score = result.get("composite_confidence_score", 0.0)
-        verdict = result.get("verdict", "BLOCK")
-        trust_tier = score_to_trust_tier(score)
+            try:
+                result = _swarm_executor.submit(_run_swarm).result(timeout=VERIFY_TIMEOUT_SECONDS)
+            except FutureTimeoutError:
+                logger.error(f"Swarm verification timed out after {VERIFY_TIMEOUT_SECONDS}s for agent {req.agent_id}")
+                return fail_closed_response(f"Swarm verification timed out after {VERIFY_TIMEOUT_SECONDS:.0f}s.")
+
+        verdict, score, reasons, scores = sanitize_swarm_result(result)
+        trust_tier = score_to_trust_tier(score) if verdict == "ALLOW" else score_to_trust_tier(min(score, 0.39))
 
         logger.info(
             f"Verification complete: agent={req.agent_id} tenant={req.tenant_id} "
@@ -275,22 +326,16 @@ def verify_agent(req: VerificationRequest):
             verdict=verdict,
             composite_confidence_score=score,
             trust_tier=trust_tier,
-            reasons=result.get("reasons", []),
-            scores=result.get("scores", {}),
+            reasons=reasons,
+            scores=scores,
         )
 
     except SwarmRateLimitExceeded:
-        raise  # Already handled above, but in case of re-raise
+        return fail_closed_response("Swarm rate limit exceeded — failing closed.")
 
     except Exception as e:
         logger.error(f"Verification failed for agent {req.agent_id}: {e}\n{traceback.format_exc()}")
-        return VerificationResponse(
-            verdict="BLOCK",
-            composite_confidence_score=0.0,
-            trust_tier="unverified",
-            reasons=[f"Swarm error: {str(e)}"],
-            scores={},
-        )
+        return fail_closed_response(f"Swarm error (fail-closed): {str(e)}")
     finally:
         client = None
 

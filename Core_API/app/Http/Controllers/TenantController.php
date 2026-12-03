@@ -13,39 +13,58 @@ use App\Services\AuditService;
 class TenantController extends Controller
 {
     /**
-     * Store and encrypt a Bring-Your-Own-Key (BYOK) for a specific enterprise tenant.
-     * 
-     * In the Cicada architecture, tenants provide their own external API keys 
-     * (e.g., OpenAI, Anthropic) which the Verification Swarm uses during auditing.
-     * This ensures Cicada does not foot the bill for extreme token processing.
+     * Store and encrypt a Bring-Your-Own-Key (BYOK) for the authenticated tenant.
      *
-     * Note: In a true production deployment, this endpoint operates behind the 
-     * 'auth:sanctum' middleware to ensure only authenticated dashboard users can invoke it.
+     * Operates behind 'portal.auth' middleware. The target tenant is always
+     * derived from the authenticated session (`portal_tenant_id`); if a client
+     * supplies `tenant_id`, it must match the authenticated tenant or HTTP 403
+     * is returned.
      *
      * @param \Illuminate\Http\Request $request
      * @return \Illuminate\Http\JsonResponse
      */
     public function bindKey(Request $request)
     {
+        $authenticatedTenantId = $request->attributes->get('portal_tenant_id');
+        if (!is_string($authenticatedTenantId) || $authenticatedTenantId === '') {
+            return response()->json([
+                'status'  => 'error',
+                'message' => 'Authenticated tenant context required.',
+            ], 401);
+        }
+
         // 1. Validate payload enforcing strict type-safety and presence constraints.
         $validated = $request->validate([
-            'tenant_id' => 'required|uuid',
-            'api_provider' => 'required|string',
-            'api_key' => 'required|string',
+            'tenant_id'    => 'sometimes|uuid',
+            'api_provider' => 'required|string|max:64|alpha_dash',
+            'api_key'      => 'required|string|min:1|max:4096',
         ]);
 
+        // Enforce strict tenant isolation: never allow binding keys for another tenant.
+        if (isset($validated['tenant_id']) && !hash_equals($authenticatedTenantId, (string) $validated['tenant_id'])) {
+            return response()->json([
+                'status'  => 'error',
+                'message' => 'Forbidden: cannot bind API keys for another tenant.',
+            ], 403);
+        }
+
+        $tenantId = $authenticatedTenantId;
+
         // 2. Encryption
-        // We never store raw API keys. We use Laravel's Crypt facade, which intrinsically 
+        // We never store raw API keys. We use Laravel's Crypt facade, which intrinsically
         // implements AES-256-GCM symmetric encryption using the APP_KEY environment variable.
         $encryptedKey = Crypt::encryptString($validated['api_key']);
 
-        $existing = DB::table('tenant_keys')->where('tenant_id', $validated['tenant_id'])->where('provider', $validated['api_provider'])->first();
+        $existing = DB::table('tenant_keys')
+            ->where('tenant_id', $tenantId)
+            ->where('provider', $validated['api_provider'])
+            ->first();
 
         // 3. Persistent Storage
-        // We use updateOrInsert to handle key rotation gracefully, matching against 
+        // We use updateOrInsert to handle key rotation gracefully, matching against
         // the unique constraint (tenant_id + provider) defined in our migration schema.
         DB::table('tenant_keys')->updateOrInsert(
-            ['tenant_id' => $validated['tenant_id'], 'provider' => $validated['api_provider']],
+            ['tenant_id' => $tenantId, 'provider' => $validated['api_provider']],
             ['payload_encrypted' => $encryptedKey, 'updated_at' => now()]
         );
 
@@ -53,15 +72,15 @@ class TenantController extends Controller
             $request,
             'api_key_rotated',
             'api_key',
-            $validated['tenant_id'] . ':' . $validated['api_provider'],
+            $tenantId . ':' . $validated['api_provider'],
             $existing ? ['action' => 'rotated'] : ['action' => 'created'],
             ['provider' => $validated['api_provider']],
-            'Operator bound or rotated API key'
+            'Tenant bound or rotated API key'
         );
 
         return response()->json([
-            'status' => 'success',
-            'message' => 'BYOK credentials bound securely.'
+            'status'  => 'success',
+            'message' => 'BYOK credentials bound securely.',
         ], 200);
     }
 }

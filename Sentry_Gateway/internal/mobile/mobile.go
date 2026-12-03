@@ -84,8 +84,10 @@ type HandshakeRequest struct {
 // PushTokenRequest is the body of POST /v1/mobile/push-token.
 type PushTokenRequest struct {
 	PushToken             string `json:"push_token"`
-	Platform              string `json:"platform"`                // "android" or "ios"
-	Ed25519PubFingerprint string `json:"ed25519_pub_fingerprint"` // hex-encoded pub key
+	Platform              string `json:"platform"`                    // "android" or "ios"
+	Ed25519PubFingerprint string `json:"ed25519_pub_fingerprint"`     // base64/hex-encoded pub key
+	Timestamp             string `json:"timestamp,omitempty"`         // RFC3339 UTC timestamp for device PoP
+	SignatureEd25519      string `json:"signature_ed25519,omitempty"` // Ed25519 sig over "push-token:<pub>:<platform>:<token>:<ts>"
 }
 
 // HeartbeatRequest is the body of POST /v1/mobile/heartbeat.

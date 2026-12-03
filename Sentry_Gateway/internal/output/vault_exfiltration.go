@@ -27,6 +27,7 @@
 package output
 
 import (
+	"net/url"
 	"strings"
 )
 
@@ -93,25 +94,28 @@ var exfiltrationSinks = []string{
 //
 // Returns a DestinationTrust classification.
 func ClassifyDestination(targetURL string, propagationAllowlist []string, historicalDomains map[string]bool) DestinationTrust {
-	urlLower := strings.ToLower(targetURL)
+	domain := extractDomain(targetURL)
+	if domain == "" {
+		return TrustUnknown
+	}
 
-	// Check propagation allowlist first (highest trust)
-	for _, domain := range propagationAllowlist {
-		if strings.Contains(urlLower, strings.ToLower(domain)) {
+	// Check propagation allowlist first (highest trust) using strict host
+	// boundary matching — never substring matching on the full URL (H-07).
+	for _, allowed := range propagationAllowlist {
+		if hostMatchesDomain(domain, allowed) {
 			return TrustPropagation
 		}
 	}
 
-	// Check exfiltration sinks
+	// Check exfiltration sinks via strict host boundary matching
 	for _, sink := range exfiltrationSinks {
-		if strings.Contains(urlLower, sink) {
+		if hostMatchesDomain(domain, sink) {
 			return TrustExfiltrationSink
 		}
 	}
 
 	// Check against historical domains
-	domain := extractDomain(urlLower)
-	if domain != "" && len(historicalDomains) > 0 {
+	if len(historicalDomains) > 0 {
 		if historicalDomains[domain] {
 			return TrustKnown
 		}
@@ -253,26 +257,36 @@ func InspectWithVaultContext(
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-// extractDomain pulls the domain from a URL string. Simple implementation that
-// handles the common case without importing net/url.
-func extractDomain(url string) string {
-	// Strip protocol
-	after := url
-	if idx := strings.Index(url, "://"); idx != -1 {
-		after = url[idx+3:]
+// extractDomain extracts the normalized lowercase hostname from a URL string
+// using net/url.Parse so path/query/userinfo segments cannot spoof the host (H-07).
+func extractDomain(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
 	}
-
-	// Strip path
-	if idx := strings.Index(after, "/"); idx != -1 {
-		after = after[:idx]
+	toParse := trimmed
+	if !strings.Contains(toParse, "://") {
+		toParse = "https://" + toParse
 	}
-
-	// Strip port
-	if idx := strings.LastIndex(after, ":"); idx != -1 {
-		after = after[:idx]
+	parsed, err := url.Parse(toParse)
+	if err != nil {
+		return ""
 	}
+	return strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+}
 
-	return after
+// hostMatchesDomain returns true only when host equals domain or is a strict
+// subdomain of domain (separated by '.').
+func hostMatchesDomain(host, domain string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	if strings.Contains(d, "://") || strings.Contains(d, "/") {
+		d = extractDomain(d)
+	}
+	if h == "" || d == "" {
+		return false
+	}
+	return h == d || strings.HasSuffix(h, "."+d)
 }
 
 // ExtractSuspectedCredentials scans the request body for credential-like

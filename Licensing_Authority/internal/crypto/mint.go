@@ -80,7 +80,9 @@ func MintLicense(claims LicenseClaims, keys *MasterKeyPair) (*SignedLicense, err
 	// We pass 'nil' for context, 'false' for deterministic (use random noise),
 	// and slice the signature array.
 	var sigMLDSA65 [mldsa65.SignatureSize]byte
-	mldsa65.SignTo(&mldsaPriv, payloadBytes, nil, false, sigMLDSA65[:])
+	if err := mldsa65.SignTo(&mldsaPriv, payloadBytes, nil, false, sigMLDSA65[:]); err != nil {
+		return nil, fmt.Errorf("failed to generate mldsa65 signature: %w", err)
+	}
 
 	// 6. Package the final artifact for delivery.
 	license := &SignedLicense{

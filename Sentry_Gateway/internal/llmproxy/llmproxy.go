@@ -55,8 +55,9 @@ const (
 // Message is a single entry in an LLM conversation context window.
 // Both OpenAI and Anthropic use this role+content structure.
 type Message struct {
-	Role    string
-	Content string // always a plain string; multi-modal blocks are flattened
+	Role          string
+	Content       string // always a plain string; multi-modal & tool_result blocks are flattened
+	HasToolResult bool   // true when role is tool/function OR message contains Anthropic tool_result blocks (H-09)
 }
 
 // ─── Request schema stubs ─────────────────────────────────────────────────────
@@ -70,7 +71,7 @@ type openAIRequest struct {
 }
 
 type anthropicRequest struct {
-	System   string `json:"system"` // top-level system prompt (not in messages[])
+	System   interface{} `json:"system"` // string OR []block (Anthropic array-form system prompts)
 	Messages []struct {
 		Role    string      `json:"role"`
 		Content interface{} `json:"content"`
@@ -135,7 +136,11 @@ func ExtractMessages(body []byte, p Provider) ([]Message, error) {
 		}
 		msgs := make([]Message, 0, len(req.Messages))
 		for _, m := range req.Messages {
-			msgs = append(msgs, Message{Role: m.Role, Content: contentToString(m.Content)})
+			text, hasToolRes := extractContent(m.Content)
+			if strings.EqualFold(m.Role, "tool") || strings.EqualFold(m.Role, "function") {
+				hasToolRes = true
+			}
+			msgs = append(msgs, Message{Role: m.Role, Content: text, HasToolResult: hasToolRes})
 		}
 		return msgs, nil
 
@@ -145,11 +150,21 @@ func ExtractMessages(body []byte, p Provider) ([]Message, error) {
 			return nil, fmt.Errorf("parse Anthropic request: %w", err)
 		}
 		msgs := make([]Message, 0, len(req.Messages)+1)
-		if req.System != "" {
-			msgs = append(msgs, Message{Role: "system", Content: req.System})
+		if req.System != nil {
+			sysText, err := extractAnthropicSystem(req.System)
+			if err != nil {
+				return nil, fmt.Errorf("parse Anthropic system prompt: %w", err)
+			}
+			if sysText != "" {
+				msgs = append(msgs, Message{Role: "system", Content: sysText})
+			}
 		}
 		for _, m := range req.Messages {
-			msgs = append(msgs, Message{Role: m.Role, Content: contentToString(m.Content)})
+			text, hasToolRes := extractContent(m.Content)
+			if strings.EqualFold(m.Role, "tool") || strings.EqualFold(m.Role, "function") {
+				hasToolRes = true
+			}
+			msgs = append(msgs, Message{Role: m.Role, Content: text, HasToolResult: hasToolRes})
 		}
 		return msgs, nil
 
@@ -158,36 +173,98 @@ func ExtractMessages(body []byte, p Provider) ([]Message, error) {
 	}
 }
 
-// contentToString flattens the content field (string or multi-modal block array)
-// into a plain string. Non-text blocks (images, tool_use) are summarised as a
-// placeholder so they contribute to the fingerprint without storing raw bytes.
-func contentToString(v interface{}) string {
-	switch c := v.(type) {
+// extractAnthropicSystem parses Anthropic's top-level `system` field, which may
+// be a plain string or an array of content blocks ([{"type":"text","text":"..."}]).
+// Fails closed on unrecognized shapes so attackers cannot bypass scanning (H-09).
+func extractAnthropicSystem(raw interface{}) (string, error) {
+	switch s := raw.(type) {
 	case string:
-		return c
+		return s, nil
 	case []interface{}:
 		var parts []string
-		for _, block := range c {
-			if m, ok := block.(map[string]interface{}); ok {
-				switch {
-				case m["type"] == "text":
-					if t, ok := m["text"].(string); ok {
-						parts = append(parts, t)
-					}
-				case m["type"] == "image_url":
-					parts = append(parts, "[image]")
-				case m["type"] == "tool_use":
-					if name, ok := m["name"].(string); ok {
-						parts = append(parts, "[tool:"+name+"]")
-					}
-				case m["type"] == "tool_result":
-					parts = append(parts, "[tool_result]")
+		for _, item := range s {
+			m, ok := item.(map[string]interface{})
+			if !ok {
+				return "", fmt.Errorf("invalid system block element type %T", item)
+			}
+			if txt, ok := m["text"].(string); ok && txt != "" {
+				parts = append(parts, txt)
+			} else if content, exists := m["content"]; exists {
+				cStr, _ := extractContent(content)
+				if cStr != "" {
+					parts = append(parts, cStr)
 				}
 			}
 		}
-		return strings.Join(parts, " ")
+		return strings.Join(parts, "\n"), nil
 	default:
-		return ""
+		return "", fmt.Errorf("unsupported system prompt type %T", raw)
+	}
+}
+
+// contentToString flattens the content field (string or multi-modal block array)
+// into a plain string.
+func contentToString(v interface{}) string {
+	text, _ := extractContent(v)
+	return text
+}
+
+// extractContent flattens string or multi-modal block arrays into plain text
+// AND extracts the inner payload of Anthropic `tool_result` blocks (marking
+// hasToolResult=true even when nested inside role="user" messages) (H-09).
+func extractContent(v interface{}) (string, bool) {
+	switch c := v.(type) {
+	case string:
+		return c, false
+	case []interface{}:
+		var parts []string
+		hasToolResult := false
+		for _, block := range c {
+			if m, ok := block.(map[string]interface{}); ok {
+				switch m["type"] {
+				case "text":
+					if t, ok := m["text"].(string); ok {
+						parts = append(parts, t)
+					}
+				case "image_url":
+					parts = append(parts, "[image]")
+				case "tool_use":
+					if name, ok := m["name"].(string); ok {
+						if inp, hasInp := m["input"]; hasInp && inp != nil {
+							if rawInp, err := json.Marshal(inp); err == nil {
+								parts = append(parts, "[tool:"+name+"] "+string(rawInp))
+								continue
+							}
+						}
+						parts = append(parts, "[tool:"+name+"]")
+					}
+				case "tool_result":
+					hasToolResult = true
+					inner, _ := extractContent(m["content"])
+					if inner != "" {
+						parts = append(parts, "[tool_result] "+inner)
+					} else {
+						parts = append(parts, "[tool_result]")
+					}
+				default:
+					// Extract any text/content field defensively from unknown block types
+					if t, ok := m["text"].(string); ok && t != "" {
+						parts = append(parts, t)
+					} else if nested, exists := m["content"]; exists {
+						inner, nestedTR := extractContent(nested)
+						if nestedTR {
+							hasToolResult = true
+						}
+						if inner != "" {
+							parts = append(parts, inner)
+						}
+					}
+				}
+			}
+		}
+		return strings.Join(parts, " "), hasToolResult
+	default:
+		return "", false
 	}
 }
 

@@ -150,3 +150,34 @@ func TestVerifyEVARToken_RejectsSessionAndPortalTokenConfusion(t *testing.T) {
 		t.Fatal("VerifyEVARToken MUST reject portal_session tokens signed by the same key")
 	}
 }
+
+func TestMintAndVerifyEVARToken_DPoPCnfBinding(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+	origPub, origPriv := GlobalSentryPublicKey, GlobalSentryPrivateKey
+	GlobalSentryPublicKey, GlobalSentryPrivateKey = pub, priv
+	defer func() {
+		GlobalSentryPublicKey, GlobalSentryPrivateKey = origPub, origPriv
+	}()
+
+	const wantJKT = "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs"
+	tok, err := MintEVARToken(AgentSpecification{
+		AgentID:  "agent-dpop",
+		TenantID: "tenant-dpop",
+		CodeHash: "sha256:dpop",
+		Scopes:   []string{"proxy:read"},
+		DPoPJKT:  wantJKT,
+	})
+	if err != nil {
+		t.Fatalf("MintEVARToken: %v", err)
+	}
+	payload, err := VerifyEVARToken(tok)
+	if err != nil {
+		t.Fatalf("VerifyEVARToken: %v", err)
+	}
+	if payload.DPoPJKT() != wantJKT {
+		t.Fatalf("DPoPJKT = %q, want %q", payload.DPoPJKT(), wantJKT)
+	}
+}

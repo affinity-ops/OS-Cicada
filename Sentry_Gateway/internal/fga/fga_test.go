@@ -169,3 +169,32 @@ func TestFGA_InactivePolicy_NeverMatches(t *testing.T) {
 		t.Error("Policy should be inactive for this test")
 	}
 }
+
+func TestMatchesPattern_TraversalAndPortNormalization(t *testing.T) {
+	cases := []struct {
+		name    string
+		pattern string
+		url     string
+		want    bool
+	}{
+		{"dotdot traversal blocked", "https://api.stripe.com/v1/charges*", "https://api.stripe.com/v1/charges/../refunds", false},
+		{"percent-encoded dotdot blocked", "https://api.stripe.com/v1/charges*", "https://api.stripe.com/v1/charges/%2e%2e/refunds", false},
+		{"double-encoded dotdot blocked", "https://api.stripe.com/v1/charges*", "https://api.stripe.com/v1/charges/%252e%252e/refunds", false},
+		{"encoded slash traversal blocked", "https://api.stripe.com/v1/charges*", "https://api.stripe.com/v1/charges/%2e%2e%2frefunds", false},
+		{"double slash traversal blocked", "https://api.stripe.com/v1/charges*", "https://api.stripe.com/v1/charges//../refunds", false},
+		{"backslash traversal blocked", "https://api.stripe.com/v1/charges*", `https://api.stripe.com/v1/charges\..\refunds`, false},
+		{"explicit non-default port rejected", "https://api.stripe.com/v1/charges*", "https://api.stripe.com:8443/v1/charges/ch_1", false},
+		{"default https port 443 allowed", "https://api.stripe.com/v1/charges*", "https://api.stripe.com:443/v1/charges/ch_1", true},
+		{"matching explicit port allowed", "https://api.stripe.com:8443/v1/charges*", "https://api.stripe.com:8443/v1/charges/ch_1", true},
+		{"mismatched explicit port rejected", "https://api.stripe.com:8443/v1/charges*", "https://api.stripe.com/v1/charges/ch_1", false},
+		{"userinfo smuggling blocked", "https://api.stripe.com/v1/charges*", "https://evil@api.stripe.com/v1/charges/ch_1", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := matchesPattern(tc.pattern, tc.url); got != tc.want {
+				t.Errorf("matchesPattern(%q, %q) = %v, want %v", tc.pattern, tc.url, got, tc.want)
+			}
+		})
+	}
+}

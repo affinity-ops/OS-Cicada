@@ -6,6 +6,7 @@ package chain
 import (
 	"crypto/ed25519"
 	"testing"
+	"time"
 )
 
 // testKeyPair generates a deterministic Ed25519 key pair for tests.
@@ -211,5 +212,51 @@ func TestEncodeDecode_Roundtrip(t *testing.T) {
 	}
 	if decoded[0].AgentID != "agent-a" {
 		t.Errorf("expected agent-a, got %s", decoded[0].AgentID)
+	}
+}
+
+func TestVerifyAndExtend_TruncationReorderingPrevHashAndExpiry(t *testing.T) {
+	pub, priv := testKeyPair(t)
+	v := NewVerifier(pub, priv, 5)
+
+	// Build a valid 3-hop chain: A -> B -> C
+	r1 := v.VerifyAndExtend("", "agent-a")
+	e1, _ := Encode(r1.Chain)
+	r2 := v.VerifyAndExtend(e1, "agent-b")
+	e2, _ := Encode(r2.Chain)
+	r3 := v.VerifyAndExtend(e2, "agent-c")
+	if !r3.Valid || len(r3.Chain) != 3 {
+		t.Fatalf("expected valid 3-hop chain, got %+v", r3)
+	}
+	if r3.Chain[0].PrevHash != "" || r3.Chain[1].PrevHash == "" || r3.Chain[2].PrevHash == "" {
+		t.Fatal("expected prev_hash chaining on hops 2 and 3")
+	}
+
+	// 1. Truncation: drop hop 0 so chain starts at depth 2 -> MUST fail (M-03)
+	truncEnc, _ := Encode(r3.Chain[1:])
+	if res := v.VerifyAndExtend(truncEnc, "agent-d"); res.Valid {
+		t.Fatal("truncated chain starting at depth 2 MUST be rejected")
+	}
+
+	// 2. Reordering / splicing: swap hops or splice hop from another chain -> MUST fail
+	other1 := v.VerifyAndExtend("", "agent-other")
+	spliced := []ChainHop{other1.Chain[0], r3.Chain[1]}
+	splicedEnc, _ := Encode(spliced)
+	if res := v.VerifyAndExtend(splicedEnc, "agent-d"); res.Valid {
+		t.Fatal("spliced hop with mismatched prev_hash MUST be rejected")
+	}
+
+	// 3. Expired hop timestamp -> MUST fail
+	expiredTS := time.Now().Add(-10 * time.Minute).UnixMilli()
+	expiredHop := ChainHop{
+		AgentID:   "agent-old",
+		Depth:     1,
+		Timestamp: expiredTS,
+		PrevHash:  "",
+		Signature: ed25519.Sign(priv, signablePayload("agent-old", 1, expiredTS, "")),
+	}
+	expiredEnc, _ := Encode([]ChainHop{expiredHop})
+	if res := v.VerifyAndExtend(expiredEnc, "agent-d"); res.Valid {
+		t.Fatal("expired chain hop MUST be rejected")
 	}
 }

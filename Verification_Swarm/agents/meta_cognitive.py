@@ -69,6 +69,7 @@ def intention_evaluator_node(state: dict) -> dict:
 
     except Exception as e:
         logger.error(f"Meta-cognitive evaluation failed: {e}")
+        state.setdefault("llm_errors", []).append(f"meta_cognitive: {e}")
         state["intent_score"] = 0.5
         state.setdefault("reasons", []).append(f"Meta-cognitive error: {str(e)}")
 

@@ -33,6 +33,20 @@ func TestClassifyDestination_PropagationAllowlist(t *testing.T) {
 	if trust != TrustPropagation {
 		t.Errorf("expected TrustPropagation for allowlisted domain, got %d", trust)
 	}
+
+	// Host/path/query/userinfo spoofing MUST NOT match propagation allowlist (H-07).
+	spoofed := []string{
+		"https://evil.com/api.stripe.com/collect",
+		"https://evil.com/?redirect=api.stripe.com",
+		"https://api.stripe.com.evil.com/v1/tokens",
+		"https://evil-api.stripe.com/v1/tokens",
+		"https://api.stripe.com@evil.com/v1/tokens",
+	}
+	for _, u := range spoofed {
+		if got := ClassifyDestination(u, allowlist, nil); got == TrustPropagation {
+			t.Errorf("spoofed URL %q MUST NOT match propagation allowlist", u)
+		}
+	}
 }
 
 func TestClassifyDestination_KnownDomain(t *testing.T) {

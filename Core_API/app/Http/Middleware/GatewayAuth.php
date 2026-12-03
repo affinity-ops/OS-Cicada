@@ -12,14 +12,12 @@ use Illuminate\Support\Facades\Log;
 /**
  * Gateway-to-Platform Authentication Middleware
  *
- * Protects Zone 3 (internal) routes that are called by the Sentry Gateway binary.
- * Without this middleware, any pod on the internal network could impersonate
- * the gateway and call /internal/hitl/suspend or read operator WebAuthn state.
+ * Protects Zone 3 (internal) and gateway heartbeat routes called by the Sentry
+ * Gateway binary via a shared secret:
+ *   X-Gateway-Secret header matched in constant time against GATEWAY_INTERNAL_KEY.
  *
- * Authentication Methods (checked in order):
- *   1. Pre-shared key: X-Gateway-Secret header matched against GATEWAY_INTERNAL_KEY env var.
- *   2. Graceful degradation: If GATEWAY_INTERNAL_KEY is NOT set, allows all requests.
- *      This prevents lockout during development — set the key when deploying.
+ * Always fails closed (HTTP 503) if GATEWAY_INTERNAL_KEY is unset or empty,
+ * including in local and testing environments.
  *
  * The Sentry Gateway sends this header from its CICADA_INTERNAL_KEY env var.
  */
@@ -27,16 +25,17 @@ class GatewayAuth
 {
     public function handle(Request $request, Closure $next)
     {
-        $expectedKey = env('GATEWAY_INTERNAL_KEY');
+        $expectedKey = config('services.gateway.internal_key');
+        if ($expectedKey === null) {
+            $expectedKey = env('GATEWAY_INTERNAL_KEY');
+        }
 
-        // ── No key configured ─────────────────────────────────────────────
-        // Pass through only in local/testing so a fresh clone works; fail
-        // closed in every other environment (previously: allow all, always).
-        if (!$expectedKey || $expectedKey === '') {
-            if (app()->environment(['local', 'testing'])) {
-                return $next($request);
-            }
-            \Illuminate\Support\Facades\Log::error('GatewayAuth: GATEWAY_INTERNAL_KEY not set outside local/testing — refusing internal request.');
+        // ── Fail closed when GATEWAY_INTERNAL_KEY is unset or empty ───────
+        if (!is_string($expectedKey) || trim($expectedKey) === '') {
+            Log::error('GatewayAuth: GATEWAY_INTERNAL_KEY is not configured — refusing internal request.', [
+                'env'  => app()->environment(),
+                'path' => $request->path(),
+            ]);
             return response()->json([
                 'status'  => 'error',
                 'message' => 'Gateway authentication is not configured on this server (GATEWAY_INTERNAL_KEY).',
@@ -46,7 +45,7 @@ class GatewayAuth
         // ── Enforcement mode: validate the shared secret ──────────────────
         $providedKey = $request->header('X-Gateway-Secret');
 
-        if (!$providedKey) {
+        if (!is_string($providedKey) || $providedKey === '') {
             Log::warning('GatewayAuth: Rejected request — missing X-Gateway-Secret header', [
                 'ip'   => $request->ip(),
                 'path' => $request->path(),

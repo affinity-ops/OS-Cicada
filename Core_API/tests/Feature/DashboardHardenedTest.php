@@ -26,6 +26,8 @@ class DashboardHardenedTest extends TestCase
 {
     use DatabaseTransactions;
 
+    private const TEST_OPERATOR_KEY = 'test-operator-key-hardened-suite';
+
     private string $tenantId;
     private string $agentId;
     private string $tenantKeyId;
@@ -33,6 +35,8 @@ class DashboardHardenedTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        config()->set('services.operator.api_key', self::TEST_OPERATOR_KEY);
+        $this->withHeaders(['X-Operator-Key' => self::TEST_OPERATOR_KEY]);
         $this->seedFullDataset();
     }
 

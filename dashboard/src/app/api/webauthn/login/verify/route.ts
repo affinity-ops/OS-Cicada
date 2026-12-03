@@ -4,10 +4,20 @@
 import { NextResponse } from 'next/server';
 import { verifyAuthenticationResponse } from '@simplewebauthn/server';
 import { cookies } from 'next/headers';
+import {
+  OPERATOR_SESSION_COOKIE,
+  OPERATOR_SESSION_TTL_SECONDS,
+  isSessionSecretConfigured,
+  signOperatorSession,
+} from '@/lib/session';
 
 const CORE_API = process.env.NEXT_PUBLIC_CORE_API_URL || 'http://localhost:8000';
 
 export async function POST(request: Request) {
+  if (!isSessionSecretConfigured()) {
+    return NextResponse.json({ error: 'Session signing not configured' }, { status: 503 });
+  }
+
   const body = await request.json();
   const cookieStore = await cookies();
   const expectedChallenge = cookieStore.get('webauthn_challenge')?.value;
@@ -52,16 +62,30 @@ export async function POST(request: Request) {
         })
       });
 
-      // Grant structural operator session bypassing login gates
+      // Mint a cryptographically signed operator session (HS256 JWT) that
+      // middleware.ts verifies via crypto.subtle. Fails closed if the
+      // session secret is not configured. NEVER the literal "authenticated".
+      let sessionToken: string;
+      try {
+        sessionToken = await signOperatorSession({
+          sub: `webauthn:${credential.credential_id}`,
+          authMethod: 'webauthn',
+        });
+      } catch (err) {
+        console.error('[AUTH] Failed to sign operator session:', err);
+        return NextResponse.json({ error: 'Session signing not configured' }, { status: 503 });
+      }
+
       const isProduction = !['localhost', '127.0.0.1'].some(h => (process.env.WEBAUTHN_ORIGIN || '').includes(h));
       const cookieWriter = await cookies();
-      cookieWriter.set('operator_session', 'authenticated', {
+      cookieWriter.set(OPERATOR_SESSION_COOKIE, sessionToken, {
           httpOnly: true,
           secure: isProduction,
-          sameSite: 'lax',
-          maxAge: 86400, // 24 Hours
+          sameSite: 'strict',
+          maxAge: OPERATOR_SESSION_TTL_SECONDS,
           path: '/',
       });
+      cookieWriter.delete('webauthn_challenge');
 
       return NextResponse.json({ verified: true });
   }

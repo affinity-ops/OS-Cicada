@@ -46,3 +46,14 @@ Or via the fleet startup script:
 |----------|---------|---------|
 | `NEXT_PUBLIC_CORE_API_URL` | `http://localhost:8000` | Core API endpoint |
 | `PORT` | `3000` | Dashboard listen port |
+
+## Security configuration (required)
+
+| Variable | Scope | Purpose |
+|---|---|---|
+| `OPERATOR_SESSION_SECRET` | server-only, ≥32 chars | HS256 key for the `operator_session` cookie. Middleware verifies signature + `exp` with Web Crypto and **denies everything** if unset. Generate: `openssl rand -hex 32`. |
+| `OPERATOR_API_KEY` | server-only | Core API operator key. Attached by the server-side proxy `/api/operator/[...path]`; **never** exposed to the browser (`NEXT_PUBLIC_OPERATOR_KEY` is no longer read). |
+| `CORE_API_INTERNAL_URL` | server-only (optional) | Core API base URL used by the proxy (falls back to `NEXT_PUBLIC_CORE_API_URL`). |
+| `OPERATOR_ALLOW_BOOTSTRAP_ENROLLMENT` | server-only (optional) | Set to `true` **only** for first-time hardware-key enrollment; otherwise `/api/webauthn/register/*` requires a valid session. |
+
+Browser code calls `operatorFetch(...)`, which rewrites Core API URLs to `/api/operator/api/v1/...`; the proxy verifies the session cookie before adding the operator key.

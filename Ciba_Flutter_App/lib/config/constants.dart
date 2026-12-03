@@ -52,9 +52,17 @@ class AppConstants {
   static const String keyX25519Public = 'aegis_x25519_pub';
   static const String keyTenantId = 'aegis_tenant_id';
   static const String keyGatewayUrl = 'aegis_gateway_url';
+  static const String keyPinnedGatewayPubKey = 'aegis_pinned_gateway_pk';
   static const String keyPairedAt = 'aegis_paired_at';
   static const String keyLastKeyRotation = 'aegis_last_key_rotation';
   static const String keyPushToken = 'aegis_push_token';
+
+  /// Optional compile-time pinned Gateway Ed25519 public key (base64).
+  /// When non-empty, QR pairing rejects any gateway key that does not match.
+  static const String pinnedGatewayPubKey = String.fromEnvironment(
+    'PINNED_GATEWAY_PK',
+    defaultValue: '',
+  );
 
   // ── App Info ───────────────────────────────────────────────────────────────
   // IMPORTANT: This MUST match the version in pubspec.yaml (currently 3.0.0+5).

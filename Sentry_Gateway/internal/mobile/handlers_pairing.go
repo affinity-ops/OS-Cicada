@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -194,10 +195,37 @@ func HandleHandshake(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// verifyPushTokenPoP verifies an Ed25519 proof-of-possession signature over
+// "push-token:<ed25519_pub>:<platform>:<push_token>:<timestamp>" within ±5m.
+func verifyPushTokenPoP(req PushTokenRequest, now time.Time) bool {
+	if req.Ed25519PubFingerprint == "" || req.Timestamp == "" || req.SignatureEd25519 == "" {
+		return false
+	}
+	ts, err := time.Parse(time.RFC3339, req.Timestamp)
+	if err != nil {
+		return false
+	}
+	skew := now.Sub(ts)
+	if skew < -5*time.Minute || skew > 5*time.Minute {
+		return false
+	}
+	pubBytes, err := decodeEd25519Key(req.Ed25519PubFingerprint)
+	if err != nil {
+		return false
+	}
+	sigBytes, err := decodeEd25519Sig(req.SignatureEd25519)
+	if err != nil {
+		return false
+	}
+	payload := fmt.Sprintf("push-token:%s:%s:%s:%s", req.Ed25519PubFingerprint, req.Platform, req.PushToken, req.Timestamp)
+	return ed25519.Verify(pubBytes, []byte(payload), sigBytes)
+}
+
 // HandlePushToken processes POST /v1/mobile/push-token.
 //
 // Called by the app on boot and whenever the FCM/APNs token refreshes.
-// The Gateway uses this token to send minimal push alerts (hold_ref only).
+// Requires EITHER valid Ed25519 device proof-of-possession OR authenticated
+// internal/operator gateway credentials (H-11).
 func HandlePushToken(w http.ResponseWriter, r *http.Request) {
 	var req PushTokenRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -212,6 +240,16 @@ func HandlePushToken(w http.ResponseWriter, r *http.Request) {
 
 	if req.Platform != "android" && req.Platform != "ios" {
 		writeError(w, "platform must be 'android' or 'ios'", http.StatusBadRequest)
+		return
+	}
+
+	if !hasOperatorOrInternalAuth(r) && !verifyPushTokenPoP(req, time.Now().UTC()) {
+		writeError(w, "unauthorized — valid device Ed25519 PoP signature or operator auth required", http.StatusUnauthorized)
+		return
+	}
+
+	if DB == nil {
+		writeError(w, "database unavailable", http.StatusServiceUnavailable)
 		return
 	}
 

@@ -1,10 +1,22 @@
 // © 2026 Patrick Matthews (Affinity Ops / Affinity Smart AI)
 // SPDX-License-Identifier: Apache-2.0
 
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { getDb, initSchema, migrateFromJson } from '../../../../../lib/db';
+import { verifyInternalGatewaySecret, verifyMasterSession } from '../../../../../lib/session';
 
-export async function POST(request: Request) {
+export async function POST(request: NextRequest) {
+  const gatewaySecretOk = await verifyInternalGatewaySecret(
+    request.headers.get('x-gateway-secret')
+  );
+  const masterSession = gatewaySecretOk
+    ? null
+    : await verifyMasterSession(request.cookies.get('cicada_master_session')?.value);
+
+  if (!gatewaySecretOk && !masterSession) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
   try {
     initSchema();
     migrateFromJson();
@@ -19,7 +31,7 @@ export async function POST(request: Request) {
       postgres_healthy = true,
     } = body;
 
-    if (!gateway_id) {
+    if (!gateway_id || typeof gateway_id !== 'string') {
       return NextResponse.json({ error: 'Missing gateway_id' }, { status: 400 });
     }
 

@@ -25,6 +25,7 @@ import (
 	"context"
 	"log"
 	"net/url"
+	"path"
 	"strings"
 
 	"github.com/asai/cicada/sentry/internal/agentcache"
@@ -89,9 +90,60 @@ func Check(ctx context.Context, agentID, targetURL, method string) (bool, error)
 	return false, nil
 }
 
+// normalizeCanonicalPath iteratively percent-decodes up to 4 times and cleans
+// traversal segments (.., %2e, %2f, backslashes, duplicate slashes) so gateway
+// FGA matching cannot be bypassed via URL parser differentials (H-06).
+func normalizeCanonicalPath(rawPath string, preserveTrailingSlash bool) (string, bool) {
+	if rawPath == "" {
+		return "", true
+	}
+	p := rawPath
+	for i := 0; i < 4; i++ {
+		decoded, err := url.PathUnescape(p)
+		if err != nil {
+			return "", false
+		}
+		if decoded == p {
+			break
+		}
+		p = decoded
+	}
+	// Reject NUL bytes in paths
+	if strings.ContainsRune(p, 0) {
+		return "", false
+	}
+	p = strings.ReplaceAll(p, "\\", "/")
+	hadLeadingSlash := strings.HasPrefix(p, "/")
+	hadTrailingSlash := strings.HasSuffix(p, "/")
+
+	cleaned := path.Clean("/" + p)
+	if !hadLeadingSlash && cleaned != "/" {
+		cleaned = strings.TrimPrefix(cleaned, "/")
+	}
+	if preserveTrailingSlash && hadTrailingSlash && cleaned != "/" {
+		cleaned += "/"
+	}
+	return cleaned, true
+}
+
+func effectivePort(scheme, port string) string {
+	if port != "" {
+		return port
+	}
+	switch strings.ToLower(scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
 // matchesPattern checks whether url matches a glob-style pattern.
-// Canonicalizes both pattern and URL via url.Parse to prevent @userinfo,
-// scheme/host spoofing, and path traversal evasions.
+// Canonicalizes both pattern and URL via url.Parse, iterative percent-decoding,
+// path.Clean, and explicit port comparison to prevent @userinfo, scheme/host/port
+// spoofing, and path traversal evasions.
 func matchesPattern(pattern, rawURL string) bool {
 	if pattern == "" {
 		return rawURL == ""
@@ -103,31 +155,63 @@ func matchesPattern(pattern, rawURL string) bool {
 	if err != nil {
 		return false
 	}
+	wildcard := strings.HasSuffix(pattern, "*")
 	cleanPattern := strings.TrimSuffix(pattern, "*")
 	parsedPattern, err := url.Parse(cleanPattern)
 	if err != nil {
 		return false
 	}
 
-	// Hostname check (if pattern specifies a hostname)
-	if parsedPattern.Hostname() != "" && !strings.EqualFold(parsedPattern.Hostname(), parsedURL.Hostname()) {
+	// Reject userinfo in target URL unless explicitly allowed by pattern
+	if parsedURL.User != nil && parsedPattern.User == nil {
 		return false
 	}
+
 	// Scheme check (if pattern specifies a scheme)
 	if parsedPattern.Scheme != "" && !strings.EqualFold(parsedPattern.Scheme, parsedURL.Scheme) {
 		return false
 	}
 
-	// Path matching
-	patternPath := parsedPattern.Path
-	if patternPath == "" && parsedPattern.Hostname() == "" {
-		patternPath = cleanPattern
+	// Hostname and explicit port check (if pattern specifies a hostname)
+	if parsedPattern.Hostname() != "" {
+		if !strings.EqualFold(parsedPattern.Hostname(), parsedURL.Hostname()) {
+			return false
+		}
+		patPort := effectivePort(parsedPattern.Scheme, parsedPattern.Port())
+		urlPort := effectivePort(parsedURL.Scheme, parsedURL.Port())
+		if patPort != "" || urlPort != "" {
+			if patPort != urlPort {
+				return false
+			}
+		}
 	}
 
-	if strings.HasSuffix(pattern, "*") {
-		return strings.HasPrefix(parsedURL.Path, patternPath) || strings.HasPrefix(rawURL, cleanPattern)
+	// Canonical path normalization (use EscapedPath to catch %2e/%2f/%252e)
+	rawTargetPath := parsedURL.EscapedPath()
+	if rawTargetPath == "" {
+		rawTargetPath = parsedURL.Path
 	}
-	return parsedURL.Path == patternPath || rawURL == cleanPattern
+	normURLPath, ok := normalizeCanonicalPath(rawTargetPath, false)
+	if !ok {
+		return false
+	}
+
+	rawPatternPath := parsedPattern.EscapedPath()
+	if rawPatternPath == "" {
+		rawPatternPath = parsedPattern.Path
+	}
+	if rawPatternPath == "" && parsedPattern.Hostname() == "" {
+		rawPatternPath = cleanPattern
+	}
+	normPatternPath, ok := normalizeCanonicalPath(rawPatternPath, wildcard)
+	if !ok {
+		return false
+	}
+
+	if wildcard {
+		return strings.HasPrefix(normURLPath, normPatternPath)
+	}
+	return normURLPath == normPatternPath
 }
 
 // MatchesPatternCanonical exports canonical pattern matching for external verification.

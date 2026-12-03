@@ -29,6 +29,7 @@ package txprofile
 
 import (
 	"encoding/json"
+	"io"
 	"math"
 	"os"
 	"regexp"
@@ -67,6 +68,12 @@ type TransactionFeatures struct {
 	// RecipientID is the primary target entity — email, user ID, customer ID,
 	// bank account identifier, etc. Extracted from the request body.
 	RecipientID string `json:"recipient_id"`
+
+	// AllRecipients captures every recipient identifier observed across the
+	// JSON payload (including duplicate keys) so parser-differential attacks
+	// (e.g., {"recipient":"known","recipient":"attacker"} or vice versa) are
+	// conservatively flagged as new entities (H-08).
+	AllRecipients []string `json:"all_recipients,omitempty"`
 
 	// Amount is the monetary value, if present. 0 if not a financial transaction.
 	Amount float64 `json:"amount"`
@@ -108,27 +115,231 @@ type AgentProfile struct {
 
 // ── Feature Extraction ───────────────────────────────────────────────────────
 
-// recipientPatterns extract recipient identifiers from JSON request bodies.
-var recipientPatterns = map[string]*regexp.Regexp{
-	"email":       regexp.MustCompile(`"(?:email|recipient|to|recipient_email)":\s*"([^"]+@[^"]+)"`),
-	"customer_id": regexp.MustCompile(`"(?:customer|customer_id|cust_id)":\s*"([^"]+)"`),
-	"user_id":     regexp.MustCompile(`"(?:user_id|userId|user|account_id)":\s*"?(\w+)"?`),
-	"bank_last4":  regexp.MustCompile(`"(?:account_last4|last4|bank_last4)":\s*"?(\d{4})"?`),
-	"phone":       regexp.MustCompile(`"(?:phone|mobile|phone_number)":\s*"([^"]+)"`),
+// recipientPatterns extract recipient identifiers from non-JSON request bodies
+// in deterministic priority order (fallback when structural JSON parsing fails).
+var recipientPatterns = []struct {
+	name string
+	re   *regexp.Regexp
+}{
+	{"email", regexp.MustCompile(`"(?:email|recipient|to|recipient_email)"\s*:\s*"([^"]+@[^"]+)"`)},
+	{"customer_id", regexp.MustCompile(`"(?:customer|customer_id|cust_id)"\s*:\s*"([^"]+)"`)},
+	{"user_id", regexp.MustCompile(`"(?:user_id|userId|user|account_id)"\s*:\s*"?(\w+)"?`)},
+	{"bank_last4", regexp.MustCompile(`"(?:account_last4|last4|bank_last4)"\s*:\s*"?(\d{4})"?`)},
+	{"phone", regexp.MustCompile(`"(?:phone|mobile|phone_number)"\s*:\s*"([^"]+)"`)},
 }
 
-// amountPatterns extract monetary values from JSON request bodies.
-var amountPattern = regexp.MustCompile(`"(?:amount|total|value|sum|price|cost)":\s*(\d+(?:\.\d+)?)`)
-var currencyPattern = regexp.MustCompile(`"(?:currency|ccy)":\s*"([A-Z]{3})"`)
+// amountPatterns extract monetary values from non-JSON bodies (including scientific notation).
+var amountPattern = regexp.MustCompile(`"(?:amount|total|value|sum|price|cost)"\s*:\s*"?(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"?`)
+var currencyPattern = regexp.MustCompile(`"(?:currency|ccy)"\s*:\s*"([A-Za-z]{3})"`)
 
-// actionTypePatterns classify the operation type from URL and body.
-var actionTypeKeywords = map[string][]string{
-	"refund":       {"refund", "reversal", "chargeback", "credit_back"},
-	"transfer":     {"transfer", "send", "payout", "wire", "remittance"},
-	"deletion":     {"delete", "remove", "purge", "destroy", "drop"},
-	"grant_admin":  {"admin", "role_change", "promote", "elevate", "grant_access"},
-	"update_config": {"config", "setting", "preference", "policy_update"},
-	"payment":      {"charge", "payment", "invoice", "billing"},
+// actionTypeRules classify the operation type in deterministic order.
+var actionTypeRules = []struct {
+	actionType string
+	keywords   []string
+}{
+	{"refund", []string{"refund", "reversal", "chargeback", "credit_back"}},
+	{"transfer", []string{"transfer", "send", "payout", "wire", "remittance"}},
+	{"deletion", []string{"delete", "remove", "purge", "destroy", "drop"}},
+	{"grant_admin", []string{"admin", "role_change", "promote", "elevate", "grant_access"}},
+	{"update_config", []string{"config", "setting", "preference", "policy_update"}},
+	{"payment", []string{"charge", "payment", "invoice", "billing"}},
+}
+
+func recipientKeyPriority(keyLower string) int {
+	switch keyLower {
+	case "email", "recipient", "to", "recipient_email":
+		return 1
+	case "customer", "customer_id", "cust_id":
+		return 2
+	case "user_id", "userid", "user", "account_id":
+		return 3
+	case "account_last4", "last4", "bank_last4":
+		return 4
+	case "phone", "mobile", "phone_number":
+		return 5
+	default:
+		return 0
+	}
+}
+
+func isAmountKey(keyLower string) bool {
+	switch keyLower {
+	case "amount", "total", "value", "sum", "price", "cost":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCurrencyKey(keyLower string) bool {
+	return keyLower == "currency" || keyLower == "ccy"
+}
+
+func parseJSONFloat(val interface{}) (float64, bool) {
+	switch v := val.(type) {
+	case json.Number:
+		f, err := strconv.ParseFloat(v.String(), 64)
+		if err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return f, true
+		}
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return f, true
+		}
+	}
+	return 0, false
+}
+
+func scalarToString(val interface{}) string {
+	switch v := val.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case json.Number:
+		return v.String()
+	default:
+		return ""
+	}
+}
+
+// extractJSONFeatures structurally walks a JSON request body using json.Decoder
+// with UseNumber() so \uXXXX escapes, whitespace around ':', scientific notation
+// (1e6), and duplicate keys are handled conservatively without regex differentials (H-08).
+func extractJSONFeatures(body string, features *TransactionFeatures) (decodedText string, ok bool) {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return "", false
+	}
+
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+
+	var textBuf strings.Builder
+	bestRecipPrio := 999
+	seenRecip := make(map[string]bool)
+
+	var walk func(tok json.Token, depth int) error
+	walk = func(tok json.Token, depth int) error {
+		if depth > 64 {
+			return nil
+		}
+		delim, isDelim := tok.(json.Delim)
+		if !isDelim {
+			if s, ok := tok.(string); ok {
+				textBuf.WriteString(s)
+				textBuf.WriteByte(' ')
+			}
+			return nil
+		}
+		switch delim {
+		case '{':
+			for dec.More() {
+				kTok, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				keyStr, ok := kTok.(string)
+				if !ok {
+					return io.ErrUnexpectedEOF
+				}
+				textBuf.WriteString(keyStr)
+				textBuf.WriteByte(' ')
+
+				vTok, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				if _, nested := vTok.(json.Delim); nested {
+					if err := walk(vTok, depth+1); err != nil {
+						return err
+					}
+					continue
+				}
+
+				if s, isStr := vTok.(string); isStr {
+					textBuf.WriteString(s)
+					textBuf.WriteByte(' ')
+				}
+
+				keyLower := strings.ToLower(keyStr)
+
+				// Conservative amount extraction: take the MAXIMUM numeric value
+				// across all occurrences (handles duplicate keys like
+				// {"amount":10,"amount":99999} or {"amount":99999,"amount":10}).
+				if isAmountKey(keyLower) {
+					if f, valid := parseJSONFloat(vTok); valid && f > features.Amount {
+						features.Amount = f
+					}
+				}
+
+				// Currency extraction
+				if isCurrencyKey(keyLower) {
+					if s := strings.ToUpper(scalarToString(vTok)); len(s) == 3 {
+						features.Currency = s
+					}
+				}
+
+				// Recipient extraction: deterministic priority + record ALL values
+				// across duplicate keys so any unknown recipient triggers NewEntity.
+				if prio := recipientKeyPriority(keyLower); prio > 0 {
+					if valStr := scalarToString(vTok); valStr != "" {
+						if !seenRecip[valStr] {
+							seenRecip[valStr] = true
+							features.AllRecipients = append(features.AllRecipients, valStr)
+						}
+						// Prefer higher-priority key class; within same priority class,
+						// last-key-wins matches standard JSON parsers while AllRecipients
+						// preserves earlier values for conservative NewEntity checks.
+						if prio <= bestRecipPrio {
+							bestRecipPrio = prio
+							features.RecipientID = valStr
+						}
+					}
+				}
+			}
+			// Consume closing '}'
+			_, err := dec.Token()
+			return err
+
+		case '[':
+			for dec.More() {
+				elemTok, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				if err := walk(elemTok, depth+1); err != nil {
+					return err
+				}
+			}
+			// Consume closing ']'
+			_, err := dec.Token()
+			return err
+		}
+		return nil
+	}
+
+	firstTok, err := dec.Token()
+	if err != nil {
+		return "", false
+	}
+	if err := walk(firstTok, 0); err != nil {
+		return "", false
+	}
+	return textBuf.String(), true
+}
+
+// hasNewRecipient returns true if the primary recipient OR any duplicate-key
+// recipient in AllRecipients is absent from profile.KnownRecipients.
+func hasNewRecipient(f TransactionFeatures, p AgentProfile) (string, bool) {
+	for _, r := range f.AllRecipients {
+		if r != "" && !p.KnownRecipients[r] {
+			return r, true
+		}
+	}
+	if f.RecipientID != "" && !p.KnownRecipients[f.RecipientID] {
+		return f.RecipientID, true
+	}
+	return "", false
 }
 
 // ExtractFeatures parses a request body and URL to extract transaction features.
@@ -138,36 +349,43 @@ func ExtractFeatures(body, targetURL, httpMethod string) TransactionFeatures {
 		HTTPMethod: strings.ToUpper(httpMethod),
 	}
 
-	// Extract recipient
-	for _, pattern := range recipientPatterns {
-		if matches := pattern.FindStringSubmatch(body); len(matches) > 1 {
-			features.RecipientID = matches[1]
-			break
+	decodedBodyText, isJSON := extractJSONFeatures(body, &features)
+
+	if !isJSON {
+		// Non-JSON fallback: deterministic ordered regex extraction
+		for _, rp := range recipientPatterns {
+			if matches := rp.re.FindStringSubmatch(body); len(matches) > 1 {
+				features.RecipientID = matches[1]
+				features.AllRecipients = append(features.AllRecipients, matches[1])
+				break
+			}
+		}
+
+		// Take maximum amount across all regex matches (conservative on duplicates)
+		for _, matches := range amountPattern.FindAllStringSubmatch(body, -1) {
+			if len(matches) > 1 {
+				if f, err := strconv.ParseFloat(matches[1], 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > features.Amount {
+					features.Amount = f
+				}
+			}
+		}
+
+		// Extract currency
+		if matches := currencyPattern.FindStringSubmatch(body); len(matches) > 1 {
+			features.Currency = strings.ToUpper(matches[1])
 		}
 	}
 
-	// Extract amount
-	if matches := amountPattern.FindStringSubmatch(body); len(matches) > 1 {
-		if f, err := strconv.ParseFloat(matches[1], 64); err == nil {
-			features.Amount = f
-		}
-	}
-
-	// Extract currency
-	if matches := currencyPattern.FindStringSubmatch(body); len(matches) > 1 {
-		features.Currency = matches[1]
-	}
-
-	// Classify action type from URL and body.
+	// Classify action type from URL and body in deterministic order.
 	// URL is checked first (higher specificity) to avoid ambiguity when
 	// the body contains keywords for a different action type (e.g., a
 	// refund request body might reference a "charge_id").
 	urlLower := strings.ToLower(targetURL)
-	bodyLower := strings.ToLower(body)
-	for actionType, keywords := range actionTypeKeywords {
-		for _, kw := range keywords {
+	bodyLower := strings.ToLower(body + " " + decodedBodyText)
+	for _, rule := range actionTypeRules {
+		for _, kw := range rule.keywords {
 			if strings.Contains(urlLower, kw) {
-				features.ActionType = actionType
+				features.ActionType = rule.actionType
 				break
 			}
 		}
@@ -177,10 +395,10 @@ func ExtractFeatures(body, targetURL, httpMethod string) TransactionFeatures {
 	}
 	// Fall back to body keywords only if URL didn't match
 	if features.ActionType == "" {
-		for actionType, keywords := range actionTypeKeywords {
-			for _, kw := range keywords {
+		for _, rule := range actionTypeRules {
+			for _, kw := range rule.keywords {
 				if strings.Contains(bodyLower, kw) {
-					features.ActionType = actionType
+					features.ActionType = rule.actionType
 					break
 				}
 			}
@@ -212,10 +430,10 @@ func DefaultDeonticRules() []DeonticRule {
 		{
 			Name: "high_value_new_recipient",
 			Condition: func(f TransactionFeatures, p AgentProfile) bool {
-				if f.Amount <= 0 || f.RecipientID == "" {
+				if f.Amount <= 0 || (f.RecipientID == "" && len(f.AllRecipients) == 0) {
 					return false
 				}
-				isNew := !p.KnownRecipients[f.RecipientID]
+				_, isNew := hasNewRecipient(f, p)
 				return isNew && f.Amount > amountThreshold
 			},
 			Message: "DEONTIC: high-value transaction to a new recipient — requires human approval",
@@ -245,7 +463,7 @@ func DefaultDeonticRules() []DeonticRule {
 					return true
 				}
 				// Any refund > threshold to a new recipient
-				isNew := f.RecipientID != "" && !p.KnownRecipients[f.RecipientID]
+				_, isNew := hasNewRecipient(f, p)
 				return isNew && f.Amount > amountThreshold/2
 			},
 			Message: "DEONTIC: unusually large refund — requires human approval",
@@ -256,7 +474,7 @@ func DefaultDeonticRules() []DeonticRule {
 				if f.ActionType != "transfer" || f.Amount <= 0 {
 					return false
 				}
-				isNew := f.RecipientID != "" && !p.KnownRecipients[f.RecipientID]
+				_, isNew := hasNewRecipient(f, p)
 				return isNew
 			},
 			Message: "DEONTIC: financial transfer to a previously unseen destination — requires human approval",
@@ -283,12 +501,12 @@ func Analyze(features TransactionFeatures, profile AgentProfile) ProfileResult {
 
 	if hasSufficientHistory {
 		// ── New entity detection ──────────────────────────────────────────
-		if features.RecipientID != "" && len(profile.KnownRecipients) > 0 {
-			if !profile.KnownRecipients[features.RecipientID] {
+		if len(profile.KnownRecipients) > 0 {
+			if newRecip, isNew := hasNewRecipient(features, profile); isNew {
 				result.NewEntity = true
 				totalScore += 0.3
 				result.Indicators = append(result.Indicators,
-					"new recipient: "+features.RecipientID+" not seen in historical profile")
+					"new recipient: "+newRecip+" not seen in historical profile")
 			}
 		}
 

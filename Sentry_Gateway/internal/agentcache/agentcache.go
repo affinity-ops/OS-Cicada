@@ -28,8 +28,10 @@ import (
 	"fmt"
 	"log"
 	"math/rand/v2"
+	"net"
 	"net/url"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -639,7 +641,11 @@ func fetchToolsFromPostgres(ctx context.Context, agentID string) ([]ToolManifest
 	}
 
 	rows, err := store.DB.Query(ctx,
-		`SELECT tool_id, COALESCE(tool_name, ''), COALESCE(tool_scope, ''), COALESCE(requires_previous_tool, '')
+		`SELECT tool_id,
+		        COALESCE(tool_name, ''),
+		        COALESCE(tool_scope, ''),
+		        COALESCE(requires_previous_tool, ''),
+		        COALESCE(to_jsonb(agent_tools)->>'url_pattern', '')
 		   FROM agent_tools
 		  WHERE agent_id = $1 AND is_active = true`,
 		agentID,
@@ -652,7 +658,7 @@ func fetchToolsFromPostgres(ctx context.Context, agentID string) ([]ToolManifest
 	var tools []ToolManifestEntry
 	for rows.Next() {
 		var t ToolManifestEntry
-		if err := rows.Scan(&t.ToolID, &t.ToolName, &t.ToolScope, &t.RequiresPreviousTool); err != nil {
+		if err := rows.Scan(&t.ToolID, &t.ToolName, &t.ToolScope, &t.RequiresPreviousTool, &t.URLPattern); err != nil {
 			return nil, fmt.Errorf("tools row scan failed: %w", err)
 		}
 		tools = append(tools, t)
@@ -803,22 +809,62 @@ func ResolveToolForRequest(tools []ToolManifestEntry, clientToolID, targetURL, h
 	return "", prereqMap, scopeMap
 }
 
+// normalizeURLPath iteratively percent-decodes up to 4 times and applies
+// path.Clean to eliminate .., %2e, %2f, backslashes, and duplicate slashes (H-06).
+func normalizeURLPath(rawPath string) string {
+	p := rawPath
+	for i := 0; i < 4; i++ {
+		decoded, err := url.PathUnescape(p)
+		if err != nil || decoded == p {
+			break
+		}
+		p = decoded
+	}
+	p = strings.ReplaceAll(p, "\\", "/")
+	cleaned := path.Clean("/" + p)
+	cleaned = strings.ToLower(strings.TrimSuffix(cleaned, "/"))
+	if cleaned == "" {
+		return "/"
+	}
+	return cleaned
+}
+
+func normalizeHostPort(scheme, rawHost string) string {
+	parsed, err := url.Parse(scheme + "://" + rawHost)
+	if err != nil || parsed.Hostname() == "" {
+		return strings.ToLower(rawHost)
+	}
+	host := strings.ToLower(parsed.Hostname())
+	port := parsed.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		return net.JoinHostPort(host, port)
+	}
+	if strings.Contains(host, ":") {
+		return "[" + host + "]"
+	}
+	return host
+}
+
 func canonicalizeTargetURL(rawURL string) (fullNoQuery, pathOnly string) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
 		return "", ""
 	}
 	if parsed, err := url.Parse(trimmed); err == nil && (parsed.Host != "" || parsed.Path != "") {
-		pathOnly = strings.ToLower(strings.TrimSuffix(parsed.Path, "/"))
-		if pathOnly == "" {
-			pathOnly = "/"
+		rawPath := parsed.EscapedPath()
+		if rawPath == "" {
+			rawPath = parsed.Path
 		}
+		pathOnly = normalizeURLPath(rawPath)
 		if parsed.Host != "" {
 			scheme := strings.ToLower(parsed.Scheme)
 			if scheme == "" {
 				scheme = "https"
 			}
-			fullNoQuery = scheme + "://" + strings.ToLower(parsed.Host) + pathOnly
+			fullNoQuery = scheme + "://" + normalizeHostPort(scheme, parsed.Host) + pathOnly
 		} else {
 			fullNoQuery = pathOnly
 		}
@@ -827,7 +873,7 @@ func canonicalizeTargetURL(rawURL string) (fullNoQuery, pathOnly string) {
 	if idx := strings.IndexAny(trimmed, "?#"); idx >= 0 {
 		trimmed = trimmed[:idx]
 	}
-	clean := strings.ToLower(strings.TrimSuffix(trimmed, "/"))
+	clean := normalizeURLPath(trimmed)
 	return clean, clean
 }
 
@@ -843,9 +889,20 @@ func scoreToolURLPattern(pattern, canonicalFull, canonicalPath string) int {
 	if idx := strings.IndexAny(pat, "?#"); idx >= 0 {
 		pat = pat[:idx]
 	}
-	pat = strings.TrimSuffix(pat, "/")
-	if pat == "" {
-		pat = "/"
+	if strings.HasPrefix(pat, "http://") || strings.HasPrefix(pat, "https://") {
+		if parsed, err := url.Parse(pat); err == nil && parsed.Host != "" {
+			scheme := strings.ToLower(parsed.Scheme)
+			p := strings.TrimSuffix(parsed.Path, "/")
+			if p == "" {
+				p = "/"
+			}
+			pat = scheme + "://" + normalizeHostPort(scheme, parsed.Host) + p
+		}
+	} else {
+		pat = strings.TrimSuffix(pat, "/")
+		if pat == "" {
+			pat = "/"
+		}
 	}
 
 	target := canonicalFull
@@ -885,16 +942,9 @@ func wildcardMatch(pattern, str string) bool {
 
 func extractCanonicalPathSegments(rawURL string) map[string]bool {
 	segs := make(map[string]bool)
-	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" {
+	_, pathPart := canonicalizeTargetURL(rawURL)
+	if pathPart == "" {
 		return segs
-	}
-	parsed, err := url.Parse(trimmed)
-	pathPart := trimmed
-	if err == nil && parsed.Path != "" {
-		pathPart = parsed.Path
-	} else if idx := strings.IndexAny(pathPart, "?#"); idx >= 0 {
-		pathPart = pathPart[:idx]
 	}
 
 	tokens := strings.FieldsFunc(strings.ToLower(pathPart), func(r rune) bool {

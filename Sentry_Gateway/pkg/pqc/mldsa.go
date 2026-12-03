@@ -29,9 +29,18 @@ import (
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 )
 
+// FIPS 204 domain-separation context strings (max 255 bytes per NIST FIPS 204 §5.2).
+const (
+	MaxContextLen    = 255
+	ContextLicenseV1 = "cicada-license-v1"
+	ContextBinaryV1  = "cicada-binary-v1"
+	ContextCIBAV1    = "cicada-ciba-v1"
+	ContextGossipV1  = "cicada-gossip-v1"
+)
+
 // ─── ML-DSA-65 Signature Verification ────────────────────────────────────────
 
-// VerifyMLDSA65 verifies an ML-DSA-65 (FIPS 204) signature.
+// VerifyMLDSA65 verifies an ML-DSA-65 (FIPS 204) signature with an empty context.
 //
 // Parameters:
 //   - publicKeyB64: base64-encoded ML-DSA-65 public key (1952 bytes decoded)
@@ -39,9 +48,18 @@ import (
 //   - signatureB64: base64-encoded ML-DSA-65 signature (3309 bytes decoded)
 //
 // Returns nil if the signature is valid, or an error describing the failure.
-// The error messages are intentionally detailed for audit logging but do NOT
-// leak the actual key material.
 func VerifyMLDSA65(publicKeyB64 string, message []byte, signatureB64 string) error {
+	return VerifyMLDSA65WithContext(publicKeyB64, message, nil, signatureB64)
+}
+
+// VerifyMLDSA65WithContext verifies a FIPS 204 ML-DSA-65 signature bound to a
+// domain-separation context string (len <= 255 bytes). Domain separation prevents
+// cross-protocol signature reuse across licenses, binary manifests, CIBA, and gossip.
+func VerifyMLDSA65WithContext(publicKeyB64 string, message, ctx []byte, signatureB64 string) error {
+	if len(ctx) > MaxContextLen {
+		return fmt.Errorf("ml-dsa-65: context length %d exceeds FIPS 204 maximum of %d bytes", len(ctx), MaxContextLen)
+	}
+
 	// ── Decode and validate the public key ────────────────────────────────
 	pubKeyBytes, err := base64.StdEncoding.DecodeString(publicKeyB64)
 	if err != nil {
@@ -70,11 +88,7 @@ func VerifyMLDSA65(publicKeyB64 string, message []byte, signatureB64 string) err
 	}
 
 	// ── Verify the signature ──────────────────────────────────────────────
-	// CIRCL's Verify returns true if the signature is valid.
-	// We pass nil for the context string (no domain separation required
-	// for our use case — the signing payload already includes hold_ref,
-	// decision, nonce, timestamp, and hash for uniqueness).
-	valid := mldsa65.Verify(&pubKey, message, nil, sigBytes)
+	valid := mldsa65.Verify(&pubKey, message, ctx, sigBytes)
 	if !valid {
 		return errors.New("ml-dsa-65: signature verification failed — payload may have been tampered with")
 	}
@@ -111,7 +125,7 @@ func GenerateMLDSA65Keypair() (pubKeyB64, privKeyB64 string, err error) {
 		nil
 }
 
-// SignMLDSA65 signs a message with an ML-DSA-65 private key.
+// SignMLDSA65 signs a message with an ML-DSA-65 private key using an empty context.
 //
 // Parameters:
 //   - privKeyB64: base64-encoded ML-DSA-65 private key (4032 bytes decoded)
@@ -119,6 +133,16 @@ func GenerateMLDSA65Keypair() (pubKeyB64, privKeyB64 string, err error) {
 //
 // Returns the base64-encoded signature (3309 bytes decoded), or an error.
 func SignMLDSA65(privKeyB64 string, message []byte) (string, error) {
+	return SignMLDSA65WithContext(privKeyB64, message, nil)
+}
+
+// SignMLDSA65WithContext signs a message with an ML-DSA-65 private key bound to
+// a FIPS 204 domain-separation context string (len <= 255 bytes).
+func SignMLDSA65WithContext(privKeyB64 string, message, ctx []byte) (string, error) {
+	if len(ctx) > MaxContextLen {
+		return "", fmt.Errorf("ml-dsa-65: context length %d exceeds FIPS 204 maximum of %d bytes", len(ctx), MaxContextLen)
+	}
+
 	privKeyBytes, err := base64.StdEncoding.DecodeString(privKeyB64)
 	if err != nil {
 		return "", fmt.Errorf("ml-dsa-65: invalid private key encoding: %w", err)
@@ -132,10 +156,8 @@ func SignMLDSA65(privKeyB64 string, message []byte) (string, error) {
 	var privKey mldsa65.PrivateKey
 	privKey.Unpack((*[mldsa65.PrivateKeySize]byte)(privKeyBytes))
 
-	// Sign with nil context string, deterministic mode (not randomized).
-	// Same convention as verification.
 	var sig [mldsa65.SignatureSize]byte
-	if err := mldsa65.SignTo(&privKey, message, nil, false, sig[:]); err != nil {
+	if err := mldsa65.SignTo(&privKey, message, ctx, false, sig[:]); err != nil {
 		return "", fmt.Errorf("ml-dsa-65: signing failed: %w", err)
 	}
 

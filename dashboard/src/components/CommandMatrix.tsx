@@ -5,6 +5,7 @@
 
 import React, { useEffect, useState, useRef, useMemo, useCallback } from 'react';
 import dynamic from 'next/dynamic';
+import { createGatewayNodeElement } from '@/lib/gatewayNodeElement';
 
 const Globe = dynamic(() => import('react-globe.gl'), { 
   ssr: false,
@@ -310,44 +311,16 @@ export const CommandMatrix = ({ gateways = [] }: { gateways?: any[] }) => {
         
         /* ── Gateway Nodes ── */
         htmlElementsData={nodes}
-        htmlElement={(d: any) => {
-          const el = document.createElement('div');
-          const size = 10 + d.size * 6;
-          const innerSize = 3 + d.size * 2;
-          
-          el.innerHTML = `
-            <div style="cursor: pointer; position: relative;">
-               <div style="
-                  width: ${size}px; height: ${size}px; border-radius: 50%; 
-                  background: ${d.color}; 
-                  display: flex; align-items: center; justify-content: center; 
-                  transform: translate(-50%, -50%); 
-                  box-shadow: 0 0 ${size}px ${statusGlow(d.status)}, 0 0 ${size * 2}px ${statusGlow(d.status)};
-                  animation: pulse-glow 2s ease-in-out infinite;
-               ">
-                  <div style="width: ${innerSize}px; height: ${innerSize}px; border-radius: 50%; background: white;"></div>
-               </div>
-               
-               <div style="position: absolute; top: -14px; left: ${size / 2 + 6}px; white-space: nowrap; pointer-events: none;">
-                  <div style="
-                     font-family: 'JetBrains Mono', monospace; font-size: 8px; font-weight: bold; 
-                     background: rgba(0,0,0,0.85); color: white; 
-                     padding: 2px 8px; 
-                     border: 1px solid rgba(255,255,255,0.08); border-radius: 4px; 
-                     border-left: 2px solid ${d.color}; 
-                     text-transform: uppercase; letter-spacing: 0.05em;
-                     backdrop-filter: blur(4px);
-                  ">
-                     ${d.name}
-                     <span style="color: ${d.color}; margin-left: 6px; font-size: 7px;">● ${d.agents} agents</span>
-                  </div>
-               </div>
-            </div>
-          `;
-          
-          el.onclick = () => handleNodeClick(d);
-          return el;
-        }}
+        htmlElement={(d: any) => createGatewayNodeElement(
+          {
+            name: d.name,
+            agents: d.agents,
+            color: d.color,
+            glow: statusGlow(d.status),
+            size: d.size,
+          },
+          () => handleNodeClick(d),
+        )}
       />
 
       {/* ── Node Detail Panel ── */}

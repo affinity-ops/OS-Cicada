@@ -34,7 +34,8 @@ Route::get('/user', function (Request $request) {
     return $request->user();
 })->middleware('auth:sanctum');
 
-Route::post('/v1/ciba/device/register', [CibaController::class, 'registerDevice']);
+Route::post('/v1/ciba/device/register', [CibaController::class, 'registerDevice'])
+    ->middleware(['portal.auth', 'throttle:auth']);
 Route::get('/v1/ciba/session/validate', [CibaController::class, 'validateSession'])
     ->middleware('auth:sanctum');
 
@@ -46,38 +47,6 @@ Route::get('/v1/ciba/session/validate', [CibaController::class, 'validateSession
 Route::prefix('v1')->middleware('throttle:auth')->group(function () {
     Route::get('/auth/me', [AuthController::class, 'me']);
     Route::post('/auth/logout', [AuthController::class, 'logout']);
-    // ┌────────────────────────────────────────────────────────────────────────┐
-    // │ TODO(security): REMOVE BEFORE PRODUCTION                              │
-    // │ This is a development-only backdoor with hardcoded credentials.        │
-    // │ It MUST be removed or replaced with proper authentication (e.g.       │
-    // │ Laravel Sanctum, Passport, or the existing OAuth flow) before any     │
-    // │ production deployment. See Finding 13 in the June 2026 audit.         │
-    // └────────────────────────────────────────────────────────────────────────┘
-    Route::post('/auth/login', function (\Illuminate\Http\Request $request) {
-        // Guard: only allow in local/testing environments
-        if (!in_array(config('app.env'), ['local', 'testing'])) {
-            return response()->json(['error' => 'This endpoint is disabled in production.'], 403);
-        }
-
-        if ($request->email === 'admin@cicada.local' && $request->password === 'password') {
-            $contact = \Illuminate\Support\Facades\DB::table('contacts')->first();
-            $tenant = \Illuminate\Support\Facades\DB::table('tenants')->where('id', $contact->tenant_id)->first();
-            
-            $tokenValue = \Illuminate\Support\Str::random(64);
-            \Illuminate\Support\Facades\DB::table('personal_access_tokens')->insert([
-                'tokenable_type' => 'contact',
-                'tokenable_id'   => $contact->id,
-                'name'           => "{$contact->id}|{$tenant->id}",
-                'token'          => hash('sha256', $tokenValue),
-                'abilities'      => json_encode(['portal:access']),
-                'created_at'     => now(),
-                'updated_at'     => now(),
-                'expires_at'     => now()->addDays(7),
-            ]);
-            return response()->json(['data' => ['token' => $tokenValue]]);
-        }
-        return response()->json(['error' => 'Unauthorized'], 401);
-    });
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -88,9 +57,6 @@ Route::prefix('v1')->middleware('throttle:api')->group(function () {
     // Vault Verification API — anyone can verify an EVAR
     Route::get('/vault/verify/{evar}', [VaultController::class, 'verifyEvar']);
 
-    // Tenant Identity & Key Management
-    Route::post('/tenant/keys', [TenantController::class, 'bindKey']);
-
     // Company Self-Registration (Landing Page → Developer Portal onboarding)
     Route::post('/provision/company', [CompanyController::class, 'register'])->middleware('throttle:auth');
     Route::get('/provision/verify', [CompanyController::class, 'verify']);
@@ -100,13 +66,17 @@ Route::prefix('v1')->middleware('throttle:api')->group(function () {
     Route::post('/billing/webhook', [BillingController::class, 'handleStripeWebhook']);
 });
 
+// Tenant Identity & Key Management — requires authenticated portal session (tenant-scoped)
+Route::post('/v1/tenant/keys', [TenantController::class, 'bindKey'])
+    ->middleware(['portal.auth', 'throttle:api']);
+
 // Federation Identity Keys (OAuth 2.1 M2M)
 Route::post('/v1/oauth/token', [OAuthController::class, 'token'])->middleware('throttle:auth');
 Route::get('/.well-known/jwks.json', [OAuthController::class, 'jwks']);
 
-// Gateway heartbeat — unauthenticated, gateway-to-platform only.
-// Identified by X-Gateway-ID header in the payload body.
-Route::post('/v1/gateway/heartbeat', [GatewayController::class, 'heartbeat'])->middleware('throttle:api');
+// Gateway heartbeat — authenticated via X-Gateway-Secret (GATEWAY_INTERNAL_KEY).
+Route::post('/v1/gateway/heartbeat', [GatewayController::class, 'heartbeat'])
+    ->middleware(['gateway.auth', 'throttle:api']);
 
 // ═══════════════════════════════════════════════════════════════════════════
 // ZONE 3: INTERNAL (Gateway-to-Platform only, not public-facing)
@@ -140,8 +110,7 @@ Route::prefix('v1/internal')->middleware(['gateway.auth', 'throttle:api'])->grou
 
 // ═══════════════════════════════════════════════════════════════════════════
 // ZONE 4: OPERATOR (admin-only — protected by OperatorAuth middleware)
-// Graceful: if OPERATOR_API_KEY env var is NOT set, allows all requests.
-// Set the env var to activate enforcement without code changes.
+// Fail-closed: returns 503 if OPERATOR_API_KEY is unset in any environment.
 // ═══════════════════════════════════════════════════════════════════════════
 Route::prefix('v1')->middleware(['operator.auth', 'throttle:admin'])->group(function () {
     // Operator Dashboard — summary and agent management
@@ -280,6 +249,7 @@ Route::prefix('v1/portal')->middleware(['portal.auth', 'throttle:api'])->group(f
     Route::get('/transactions', [PortalController::class, 'transactions']);
     Route::get('/flow-data', [PortalController::class, 'flowData']);
     Route::get('/tenant/keys', [PortalController::class, 'keys']);
+    Route::post('/tenant/keys', [TenantController::class, 'bindKey']);
     Route::get('/company', [PortalController::class, 'company']);
     Route::put('/company', [PortalController::class, 'updateCompany']);
     Route::put('/billing/plan', [PortalController::class, 'updatePlan']);

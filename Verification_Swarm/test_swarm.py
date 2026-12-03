@@ -180,6 +180,31 @@ class TestJudgeNode:
         result = self.node(state)
         assert result["verdict"] == "ALLOW"
 
+    def test_llm_errors_force_block_even_with_high_scores(self):
+        """H-15: any recorded LLM/BYOK error must FAIL CLOSED regardless of scores."""
+        state = {
+            "adversarial_score": 0.95,
+            "sandbox_score": 0.95,
+            "factual_score": 0.95,
+            "intent_score": 0.95,
+            "reasons": [],
+            "llm_errors": ["adversarial: API timeout"],
+        }
+        result = self.node(state)
+        assert result["verdict"] == "BLOCK"
+        assert any("FAIL-CLOSED" in r for r in result["reasons"])
+
+    def test_agent_llm_failures_are_recorded(self):
+        from agents.adversarial_editor import adversarial_evaluation_node
+        from agents.sandbox_interactor import sandbox_interaction_node
+
+        client = MagicMock()
+        client.chat.completions.create.side_effect = Exception("API timeout")
+        state = {"openai_client": client, "extracted_claims": [], "payload": {}, "reasons": []}
+        state = adversarial_evaluation_node(state)
+        state = sandbox_interaction_node(state)
+        assert len(state["llm_errors"]) == 2
+
     def test_verdict_includes_reason(self):
         state = {"adversarial_score": 0.9, "sandbox_score": 0.9, "factual_score": 0.9, "intent_score": 0.9, "reasons": []}
         result = self.node(state)
