@@ -19,8 +19,8 @@ identifiers:
     value: "10.2139/ssrn.6898119"
     description: "SSRN Preprint DOI (June 2026 Version 2)"
 license: Apache-2.0
-version: "1.0.5"
-date-released: "2026-11-09"
+version: "1.0.6"
+date-released: "2026-12-03"
 keywords:
   - ai-agents
   - zero-trust

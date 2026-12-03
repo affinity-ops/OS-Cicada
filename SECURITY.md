@@ -26,7 +26,7 @@ Report suspected vulnerabilities privately using either of the following channel
 To help us triage and remediate quickly, please include as much of the following as practical:
 
 - Affected component(s) and file path(s) (e.g., `Sentry_Gateway/`, `Sentry_Gateway/pkg/pqc/`, `Ciba_Flutter_App/`, `Core_API/`)
-- Commit SHA or release tag (e.g., `v1.0.5`)
+- Commit SHA or release tag (e.g., `v1.0.6`)
 - Description of the issue and potential security impact
 - Minimal reproduction steps, test case, or proof-of-concept (if available)
 - Your preferred disclosure timeline and how you would like to be credited (if at all)
