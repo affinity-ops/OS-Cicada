@@ -473,23 +473,24 @@ func TestHandleMCPExecution_PipelineAndManifest(t *testing.T) {
 		}
 	})
 
-	// 2. Unmapped MCP tool for agent with manifest is denied fail-closed
+	// 2. Unmapped MCP tool for authenticated Aegis principal with manifest is denied fail-closed
+	//    even when the caller attempts to spoof X-Cicada-Agent-ID (H-09).
 	t.Run("MCP_ManifestUnmappedTool_Denied", func(t *testing.T) {
-		agentID := "mcp-restricted-caller"
-		agentcache.SetTools(agentID, []agentcache.ToolManifestEntry{
+		const pinnedPrincipal = "aegis-mcp-caller"
+		agentcache.SetTools(pinnedPrincipal, []agentcache.ToolManifestEntry{
 			{
 				ToolID:    "mcp:read_telemetry",
 				ToolName:  "Read Telemetry",
 				ToolScope: "read",
 			},
 		})
-		defer agentcache.ClearTools(agentID)
+		defer agentcache.ClearTools(pinnedPrincipal)
 
 		body := `{"name":"quarantine_agent","inputSchema":{"target_id":"agent-01"}}`
 		req := httptest.NewRequest(http.MethodPost, "/v1/mcp/execute", strings.NewReader(body))
 		req.RemoteAddr = "127.0.0.1:54321"
 		req.Header.Set("Authorization", "Bearer test-aegis-master-secret")
-		req.Header.Set("X-Cicada-Agent-ID", agentID)
+		req.Header.Set("X-Cicada-Agent-ID", "mcp-spoofed-unrestricted-caller")
 		rec := httptest.NewRecorder()
 
 		handleMCPExecution(rec, req)
