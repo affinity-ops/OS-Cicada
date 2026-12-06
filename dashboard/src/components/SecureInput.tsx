@@ -1,8 +1,66 @@
 // © 2026 Patrick Matthews (Affinity Ops / Affinity Smart AI)
 // SPDX-License-Identifier: Apache-2.0
 
-import React, { useState, useRef, useEffect } from "react";
-import { Lock, AlertCircle, CheckCircle2 } from "lucide-react";
+import React, { useState, useRef } from "react";
+
+interface IconProps {
+  className?: string;
+}
+
+const LockIcon: React.FC<IconProps> = ({ className }) => (
+  <svg
+    data-testid="lock-icon"
+    aria-hidden="true"
+    xmlns="http://www.w3.org/2000/svg"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={className}
+  >
+    <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
+    <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+  </svg>
+);
+
+const AlertCircleIcon: React.FC<IconProps> = ({ className }) => (
+  <svg
+    data-testid="alert-icon"
+    aria-hidden="true"
+    xmlns="http://www.w3.org/2000/svg"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={className}
+  >
+    <circle cx="12" cy="12" r="10" />
+    <line x1="12" x2="12" y1="8" y2="12" />
+    <line x1="12" x2="12.01" y1="16" y2="16" />
+  </svg>
+);
+
+const CheckCircle2Icon: React.FC<IconProps> = ({ className }) => (
+  <svg
+    data-testid="check-icon"
+    aria-hidden="true"
+    xmlns="http://www.w3.org/2000/svg"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={className}
+  >
+    <circle cx="12" cy="12" r="10" />
+    <path d="m9 12 2 2 4-4" />
+  </svg>
+);
 
 interface SecureInputProps {
   label: string;
@@ -38,7 +96,7 @@ export const SecureInput: React.FC<SecureInputProps> = ({ label, provider, tenan
       if (!response.ok) throw new Error("KMS Cipher Rejection");
 
       setStatus("success");
-    } catch (e) {
+    } catch {
       setStatus("error");
     } finally {
       // **ZERO-VISIBILITY MANDATE**
@@ -58,7 +116,7 @@ export const SecureInput: React.FC<SecureInputProps> = ({ label, provider, tenan
       <div className="flex items-center justify-between mb-4">
         <div className="flex items-center space-x-3">
           <div className="bg-blue-500/10 p-2 rounded-lg border border-blue-500/20">
-            <Lock className="w-5 h-5 text-blue-400" />
+            <LockIcon className="w-5 h-5 text-blue-400" />
           </div>
           <div>
             <h3 className="text-sm font-semibold text-gray-200">{label}</h3>
@@ -83,8 +141,8 @@ export const SecureInput: React.FC<SecureInputProps> = ({ label, provider, tenan
         >
           {status === "idle" && "Bind to Vault"}
           {status === "binding" && "Encrypting..."}
-          {status === "success" && <CheckCircle2 className="w-5 h-5" />}
-          {status === "error" && <AlertCircle className="w-5 h-5 text-red-300" />}
+          {status === "success" && <CheckCircle2Icon className="w-5 h-5" />}
+          {status === "error" && <AlertCircleIcon className="w-5 h-5 text-red-300" />}
         </button>
       </div>
 

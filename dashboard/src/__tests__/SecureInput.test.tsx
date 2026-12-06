@@ -6,14 +6,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 
-// Mock lucide-react icons since the package isn't installed as a prod dependency.
-vi.mock('lucide-react', () => ({
-  Lock: (props: Record<string, unknown>) => <svg data-testid="lock-icon" {...props} />,
-  AlertCircle: (props: Record<string, unknown>) => <svg data-testid="alert-icon" {...props} />,
-  CheckCircle2: (props: Record<string, unknown>) => <svg data-testid="check-icon" {...props} />,
-}));
-
-// Must import SecureInput AFTER mocking lucide-react
 import { SecureInput } from '@/components/SecureInput';
 
 describe('SecureInput', () => {
