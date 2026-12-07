@@ -72,13 +72,18 @@ func RegisterRoutes(r chi.Router) {
 // The device sends its public keys and a signed challenge to prove
 // possession of the corresponding private keys.
 type HandshakeRequest struct {
-	Ed25519Pub         string `json:"ed25519_pub"`         // hex-encoded
-	X25519Pub          string `json:"x25519_pub"`          // hex-encoded
-	MlDsa65Pub         string `json:"ml_dsa65_pub,omitempty"`
-	MlKem768Pub        string `json:"ml_kem768_pub,omitempty"`
-	ChallengeSignature string `json:"challenge_signature"` // Ed25519 sig over the nonce
-	Nonce              string `json:"nonce"`               // the nonce from the QR code
-	PqcDiag            string `json:"pqc_diag,omitempty"`  // diagnostic info from app
+	Ed25519Pub         string `json:"ed25519_pub"`              // base64-encoded (32 bytes)
+	X25519Pub          string `json:"x25519_pub"`               // base64-encoded (32 bytes)
+	PqcSigAlg          string `json:"pqc_sig_alg,omitempty"`    // "ML-DSA-87" (default) or "ML-DSA-65"
+	MlDsa87Pub         string `json:"ml_dsa87_pub,omitempty"`   // base64-encoded ML-DSA-87 pub key (2592 bytes)
+	SlhDsaPub          string `json:"slh_dsa_pub,omitempty"`    // base64-encoded SLH-DSA pub key (32 bytes for SHA2-128f)
+	SlhDsaAlg          string `json:"slh_dsa_alg,omitempty"`    // optional, defaults to "SLH-DSA-SHA2-128f"
+	MlKem1024Pub       string `json:"ml_kem1024_pub,omitempty"` // base64-encoded ML-KEM-1024 pub key (1568 bytes)
+	MlDsa65Pub         string `json:"ml_dsa65_pub,omitempty"`   // legacy backward-compat ML-DSA-65 pub key (1952 bytes)
+	MlKem768Pub        string `json:"ml_kem768_pub,omitempty"`  // legacy backward-compat ML-KEM-768 pub key (1184 bytes)
+	ChallengeSignature string `json:"challenge_signature"`      // Ed25519 sig over the nonce
+	Nonce              string `json:"nonce"`                    // the nonce from the QR code
+	PqcDiag            string `json:"pqc_diag,omitempty"`       // diagnostic info from app
 }
 
 // PushTokenRequest is the body of POST /v1/mobile/push-token.
@@ -114,7 +119,12 @@ type BatchDecision struct {
 	GatewayTimestamp string `json:"gateway_timestamp"`
 	HoldPayloadHash  string `json:"hold_payload_hash"`
 	SignatureEd25519 string `json:"signature_ed25519"`
-	SignatureMlDsa65 string `json:"signature_ml_dsa65,omitempty"`
+	PqcSigAlg        string `json:"pqc_sig_alg,omitempty"`        // "ML-DSA-87" or "ML-DSA-65"
+	SignatureMlDsa87 string `json:"signature_ml_dsa87,omitempty"` // base64 ML-DSA-87 sig (4627 bytes)
+	SignatureMlDsa65 string `json:"signature_ml_dsa65,omitempty"` // legacy base64 ML-DSA-65 sig (3309 bytes)
+	SignatureSlhDsa  string `json:"signature_slh_dsa,omitempty"`  // base64 SLH-DSA step-up sig (17088 bytes for SHA2-128f)
+	SlhDsaAlg        string `json:"slh_dsa_alg,omitempty"`        // optional, defaults to "SLH-DSA-SHA2-128f"
+	RequireStepUpPQC bool   `json:"require_step_up_pqc,omitempty"`
 	Ed25519Pub       string `json:"ed25519_pub"`
 	AttestationToken string `json:"attestation_token"`
 }

@@ -1,15 +1,27 @@
 /*
  * Cicada Aegis — OQS C Bridge Implementation
  *
- * Wraps liboqs calls for ML-DSA-65 and ML-KEM-768 into a simple C API
- * that can be called from Swift via the bridging header.
+ * Wraps liboqs calls for ML-DSA-65, ML-DSA-87, SLH-DSA-SHA2-128f,
+ * ML-KEM-768, and ML-KEM-1024 into a hardened C API callable from Swift
+ * via the bridging header.
  *
- * This file links against liboqs.a. Build liboqs with:
+ * Security invariants:
+ *   - Every function validates non-NULL pointers and exact byte lengths
+ *     (len == expected_len) BEFORE any allocation or liboqs invocation.
+ *   - Every calloc()/malloc() and OQS_*_new() result is checked.
+ *   - Unified goto cleanup releases all resources and wipes sensitive
+ *     buffers with OQS_MEM_cleanse().
+ *
+ * Build liboqs for iOS with:
  *   cmake -DCMAKE_OSX_ARCHITECTURES=arm64 \
  *         -DCMAKE_SYSTEM_NAME=iOS \
  *         -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
  *         -DOQS_ENABLE_SIG_ML_DSA=ON \
- *         -DOQS_ENABLE_KEM_ML_KEM=ON ..
+ *         -DOQS_ENABLE_SIG_SLH_DSA=ON \
+ *         -DOQS_ENABLE_KEM_ML_KEM=ON \
+ *         -DOQS_MINIMAL_BUILD="SIG_ml_dsa_65;SIG_ml_dsa_87;SIG_slh_dsa_pure_sha2_128f;KEM_ml_kem_768;KEM_ml_kem_1024" \
+ *         -DOQS_BUILD_ONLY_LIB=ON \
+ *         -DOQS_USE_OPENSSL=OFF ..
  */
 
 #include "OqsBridge.h"
@@ -17,14 +29,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* ── ML-DSA-65 (Digital Signatures) ─────────────────────────────────────── */
+/* ── Generic Hardened Signature Helpers ─────────────────────────────────── */
 
-OqsKeyPair* oqs_ml_dsa65_keygen(void) {
+static OqsKeyPair* oqs_sig_keygen_alg(const char *alg_name) {
     OQS_SIG *sig = NULL;
     OqsKeyPair *kp = NULL;
     OqsKeyPair *result = NULL;
 
-    sig = OQS_SIG_new(OQS_SIG_alg_ml_dsa_65);
+    sig = OQS_SIG_new(alg_name);
     if (!sig) {
         goto cleanup;
     }
@@ -59,7 +71,8 @@ cleanup:
     return result;
 }
 
-OqsBuffer* oqs_ml_dsa65_sign(
+static OqsBuffer* oqs_sig_sign_alg(
+    const char *alg_name,
     const uint8_t *message, size_t message_len,
     const uint8_t *secret_key, size_t secret_key_len
 ) {
@@ -72,7 +85,7 @@ OqsBuffer* oqs_ml_dsa65_sign(
         goto cleanup;
     }
 
-    sig = OQS_SIG_new(OQS_SIG_alg_ml_dsa_65);
+    sig = OQS_SIG_new(alg_name);
     if (!sig) {
         goto cleanup;
     }
@@ -96,6 +109,7 @@ OqsBuffer* oqs_ml_dsa65_sign(
 
     if (OQS_SIG_sign(sig, buf->data, &sig_len,
                      message, message_len, secret_key) != OQS_SUCCESS ||
+        sig_len == 0 ||
         sig_len > sig->length_signature) {
         goto cleanup;
     }
@@ -114,7 +128,8 @@ cleanup:
     return result;
 }
 
-int oqs_ml_dsa65_verify(
+static int oqs_sig_verify_alg(
+    const char *alg_name,
     const uint8_t *message, size_t message_len,
     const uint8_t *signature, size_t signature_len,
     const uint8_t *public_key, size_t public_key_len
@@ -126,15 +141,14 @@ int oqs_ml_dsa65_verify(
         goto cleanup;
     }
 
-    sig = OQS_SIG_new(OQS_SIG_alg_ml_dsa_65);
+    sig = OQS_SIG_new(alg_name);
     if (!sig) {
         goto cleanup;
     }
 
-    /* Enforce exact public key length and signature length bounds before liboqs. */
+    /* Enforce exact public key and signature lengths before calling liboqs. */
     if (public_key_len != sig->length_public_key ||
-        signature_len == 0 ||
-        signature_len > sig->length_signature) {
+        signature_len != sig->length_signature) {
         goto cleanup;
     }
 
@@ -150,14 +164,14 @@ cleanup:
     return valid;
 }
 
-/* ── ML-KEM-768 (Key Encapsulation Mechanism) ───────────────────────────── */
+/* ── Generic Hardened KEM Helpers ───────────────────────────────────────── */
 
-OqsKeyPair* oqs_ml_kem768_keygen(void) {
+static OqsKeyPair* oqs_kem_keygen_alg(const char *alg_name) {
     OQS_KEM *kem = NULL;
     OqsKeyPair *kp = NULL;
     OqsKeyPair *result = NULL;
 
-    kem = OQS_KEM_new(OQS_KEM_alg_ml_kem_768);
+    kem = OQS_KEM_new(alg_name);
     if (!kem) {
         goto cleanup;
     }
@@ -192,7 +206,8 @@ cleanup:
     return result;
 }
 
-OqsEncapsResult* oqs_ml_kem768_encaps(
+static OqsEncapsResult* oqs_kem_encaps_alg(
+    const char *alg_name,
     const uint8_t *public_key, size_t public_key_len
 ) {
     OQS_KEM *kem = NULL;
@@ -203,7 +218,7 @@ OqsEncapsResult* oqs_ml_kem768_encaps(
         goto cleanup;
     }
 
-    kem = OQS_KEM_new(OQS_KEM_alg_ml_kem_768);
+    kem = OQS_KEM_new(alg_name);
     if (!kem) {
         goto cleanup;
     }
@@ -243,7 +258,8 @@ cleanup:
     return result;
 }
 
-OqsBuffer* oqs_ml_kem768_decaps(
+static OqsBuffer* oqs_kem_decaps_alg(
+    const char *alg_name,
     const uint8_t *ciphertext, size_t ciphertext_len,
     const uint8_t *secret_key, size_t secret_key_len
 ) {
@@ -255,7 +271,7 @@ OqsBuffer* oqs_ml_kem768_decaps(
         goto cleanup;
     }
 
-    kem = OQS_KEM_new(OQS_KEM_alg_ml_kem_768);
+    kem = OQS_KEM_new(alg_name);
     if (!kem) {
         goto cleanup;
     }
@@ -292,6 +308,110 @@ cleanup:
         OQS_KEM_free(kem);
     }
     return result;
+}
+
+/* ── ML-DSA-65 (FIPS 204 Category 3 — Legacy Compat) ────────────────────── */
+
+OqsKeyPair* oqs_ml_dsa65_keygen(void) {
+    return oqs_sig_keygen_alg(OQS_SIG_alg_ml_dsa_65);
+}
+
+OqsBuffer* oqs_ml_dsa65_sign(
+    const uint8_t *message, size_t message_len,
+    const uint8_t *secret_key, size_t secret_key_len
+) {
+    return oqs_sig_sign_alg(OQS_SIG_alg_ml_dsa_65, message, message_len, secret_key, secret_key_len);
+}
+
+int oqs_ml_dsa65_verify(
+    const uint8_t *message, size_t message_len,
+    const uint8_t *signature, size_t signature_len,
+    const uint8_t *public_key, size_t public_key_len
+) {
+    return oqs_sig_verify_alg(OQS_SIG_alg_ml_dsa_65, message, message_len,
+                              signature, signature_len, public_key, public_key_len);
+}
+
+/* ── ML-DSA-87 (FIPS 204 Category 5 — Default Routine Signature) ────────── */
+
+OqsKeyPair* oqs_ml_dsa87_keygen(void) {
+    return oqs_sig_keygen_alg(OQS_SIG_alg_ml_dsa_87);
+}
+
+OqsBuffer* oqs_ml_dsa87_sign(
+    const uint8_t *message, size_t message_len,
+    const uint8_t *secret_key, size_t secret_key_len
+) {
+    return oqs_sig_sign_alg(OQS_SIG_alg_ml_dsa_87, message, message_len, secret_key, secret_key_len);
+}
+
+int oqs_ml_dsa87_verify(
+    const uint8_t *message, size_t message_len,
+    const uint8_t *signature, size_t signature_len,
+    const uint8_t *public_key, size_t public_key_len
+) {
+    return oqs_sig_verify_alg(OQS_SIG_alg_ml_dsa_87, message, message_len,
+                              signature, signature_len, public_key, public_key_len);
+}
+
+/* ── SLH-DSA-SHA2-128f (FIPS 205 — Cross-Family Step-Up Signature) ──────── */
+
+OqsKeyPair* oqs_slh_dsa_sha2_128f_keygen(void) {
+    return oqs_sig_keygen_alg(OQS_SIG_alg_slh_dsa_pure_sha2_128f);
+}
+
+OqsBuffer* oqs_slh_dsa_sha2_128f_sign(
+    const uint8_t *message, size_t message_len,
+    const uint8_t *secret_key, size_t secret_key_len
+) {
+    return oqs_sig_sign_alg(OQS_SIG_alg_slh_dsa_pure_sha2_128f, message, message_len, secret_key, secret_key_len);
+}
+
+int oqs_slh_dsa_sha2_128f_verify(
+    const uint8_t *message, size_t message_len,
+    const uint8_t *signature, size_t signature_len,
+    const uint8_t *public_key, size_t public_key_len
+) {
+    return oqs_sig_verify_alg(OQS_SIG_alg_slh_dsa_pure_sha2_128f, message, message_len,
+                              signature, signature_len, public_key, public_key_len);
+}
+
+/* ── ML-KEM-768 (FIPS 203 Category 3 — Legacy Compat) ───────────────────── */
+
+OqsKeyPair* oqs_ml_kem768_keygen(void) {
+    return oqs_kem_keygen_alg(OQS_KEM_alg_ml_kem_768);
+}
+
+OqsEncapsResult* oqs_ml_kem768_encaps(
+    const uint8_t *public_key, size_t public_key_len
+) {
+    return oqs_kem_encaps_alg(OQS_KEM_alg_ml_kem_768, public_key, public_key_len);
+}
+
+OqsBuffer* oqs_ml_kem768_decaps(
+    const uint8_t *ciphertext, size_t ciphertext_len,
+    const uint8_t *secret_key, size_t secret_key_len
+) {
+    return oqs_kem_decaps_alg(OQS_KEM_alg_ml_kem_768, ciphertext, ciphertext_len, secret_key, secret_key_len);
+}
+
+/* ── ML-KEM-1024 (FIPS 203 Category 5 — Default KEM) ────────────────────── */
+
+OqsKeyPair* oqs_ml_kem1024_keygen(void) {
+    return oqs_kem_keygen_alg(OQS_KEM_alg_ml_kem_1024);
+}
+
+OqsEncapsResult* oqs_ml_kem1024_encaps(
+    const uint8_t *public_key, size_t public_key_len
+) {
+    return oqs_kem_encaps_alg(OQS_KEM_alg_ml_kem_1024, public_key, public_key_len);
+}
+
+OqsBuffer* oqs_ml_kem1024_decaps(
+    const uint8_t *ciphertext, size_t ciphertext_len,
+    const uint8_t *secret_key, size_t secret_key_len
+) {
+    return oqs_kem_decaps_alg(OQS_KEM_alg_ml_kem_1024, ciphertext, ciphertext_len, secret_key, secret_key_len);
 }
 
 /* ── Memory management ──────────────────────────────────────────────────── */

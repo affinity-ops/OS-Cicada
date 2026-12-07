@@ -1,6 +1,6 @@
 # Security Policy
 
-Affinity Ops takes the security of **OS-Cicada** seriously — especially across our cryptographic, post-quantum (ML-DSA-65 / ML-KEM-768), gateway enforcement, and mobile CIBA signing components. We welcome responsible disclosure from security researchers and the broader community.
+Affinity Ops takes the security of **OS-Cicada** seriously — especially across our cryptographic and post-quantum (`ML-DSA-87`, `SLH-DSA`, `ML-KEM-1024`, plus backward-compatible `ML-DSA-65` / `ML-KEM-768`), gateway enforcement, and mobile CIBA signing components. We welcome responsible disclosure from security researchers and the broader community.
 
 ## Supported Versions
 
@@ -9,6 +9,7 @@ Security updates are applied to the latest release series and the `main` branch:
 | Version | Supported |
 | ------- | --------- |
 | `main`  | Yes       |
+| `1.1.x` | Yes       |
 | `1.0.x` | Yes       |
 | `< 1.0` | No        |
 
@@ -37,7 +38,7 @@ We commit to the following response targets for valid private security reports:
 
 - **Acknowledgement:** Within **48 hours** of receipt.
 - **Triage & Assessment:** Within **5 business days**, confirming whether the finding affects current branches/releases and outlining our remediation plan.
-- **Remediation & Verification:** Security fixes are paired with regression tests (including sanitizer / fault-injection coverage for native C/JNI bridges where applicable) and published promptly.
+- **Remediation & Verification:** Security fixes are paired with regression tests — including `-std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined` negative and fault-injection suites for the native C/JNI `liboqs` bridges (`Ciba_Flutter_App/test/native/test_oqs_bridges.c`, 20 suites in CI) — and published promptly.
 - **Coordinated Disclosure:** We support a standard 90-day disclosure window or any mutually agreed academic/research embargo timeline. Once a fix is published, we are happy to credit researchers in release notes and security advisories with their consent.
 
 ## Scope

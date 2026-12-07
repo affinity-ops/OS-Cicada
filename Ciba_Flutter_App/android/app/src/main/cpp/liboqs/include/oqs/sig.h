@@ -38,6 +38,12 @@ extern "C" {
 #define OQS_SIG_alg_ml_dsa_65 "ML-DSA-65"
 /** Algorithm identifier for ML-DSA-87 */
 #define OQS_SIG_alg_ml_dsa_87 "ML-DSA-87"
+/** Algorithm identifier for ML-DSA-44-extmu */
+#define OQS_SIG_alg_ml_dsa_44_extmu "ML-DSA-44-extmu"
+/** Algorithm identifier for ML-DSA-65-extmu */
+#define OQS_SIG_alg_ml_dsa_65_extmu "ML-DSA-65-extmu"
+/** Algorithm identifier for ML-DSA-87-extmu */
+#define OQS_SIG_alg_ml_dsa_87_extmu "ML-DSA-87-extmu"
 /** Algorithm identifier for Falcon-512 */
 #define OQS_SIG_alg_falcon_512 "Falcon-512"
 /** Algorithm identifier for Falcon-1024 */
@@ -90,6 +96,66 @@ extern "C" {
 #define OQS_SIG_alg_cross_rsdpg_256_fast "cross-rsdpg-256-fast"
 /** Algorithm identifier for cross-rsdpg-256-small */
 #define OQS_SIG_alg_cross_rsdpg_256_small "cross-rsdpg-256-small"
+/** Algorithm identifier for QRUOV-1q7L10-aes */
+#define OQS_SIG_alg_qruov_1q7L10aes "QRUOV-1q7L10-aes"
+/** Algorithm identifier for QRUOV-1q7L10-shake */
+#define OQS_SIG_alg_qruov_1q7L10shake "QRUOV-1q7L10-shake"
+/** Algorithm identifier for QRUOV-1q31L3-aes */
+#define OQS_SIG_alg_qruov_1q31L3aes "QRUOV-1q31L3-aes"
+/** Algorithm identifier for QRUOV-1q31L3-shake */
+#define OQS_SIG_alg_qruov_1q31L3shake "QRUOV-1q31L3-shake"
+/** Algorithm identifier for QRUOV-1q31L10-aes */
+#define OQS_SIG_alg_qruov_1q31L10aes "QRUOV-1q31L10-aes"
+/** Algorithm identifier for QRUOV-1q31L10-shake */
+#define OQS_SIG_alg_qruov_1q31L10shake "QRUOV-1q31L10-shake"
+/** Algorithm identifier for QRUOV-1q127L3-aes */
+#define OQS_SIG_alg_qruov_1q127L3aes "QRUOV-1q127L3-aes"
+/** Algorithm identifier for QRUOV-1q127L3-shake */
+#define OQS_SIG_alg_qruov_1q127L3shake "QRUOV-1q127L3-shake"
+/** Algorithm identifier for QRUOV-1q127L10-aes */
+#define OQS_SIG_alg_qruov_1q127L10aes "QRUOV-1q127L10-aes"
+/** Algorithm identifier for QRUOV-1q127L10-shake */
+#define OQS_SIG_alg_qruov_1q127L10shake "QRUOV-1q127L10-shake"
+/** Algorithm identifier for QRUOV-3q7L10-aes */
+#define OQS_SIG_alg_qruov_3q7L10aes "QRUOV-3q7L10-aes"
+/** Algorithm identifier for QRUOV-3q7L10-shake */
+#define OQS_SIG_alg_qruov_3q7L10shake "QRUOV-3q7L10-shake"
+/** Algorithm identifier for QRUOV-3q31L3-aes */
+#define OQS_SIG_alg_qruov_3q31L3aes "QRUOV-3q31L3-aes"
+/** Algorithm identifier for QRUOV-3q31L3-shake */
+#define OQS_SIG_alg_qruov_3q31L3shake "QRUOV-3q31L3-shake"
+/** Algorithm identifier for QRUOV-3q31L10-aes */
+#define OQS_SIG_alg_qruov_3q31L10aes "QRUOV-3q31L10-aes"
+/** Algorithm identifier for QRUOV-3q31L10-shake */
+#define OQS_SIG_alg_qruov_3q31L10shake "QRUOV-3q31L10-shake"
+/** Algorithm identifier for QRUOV-3q127L3-aes */
+#define OQS_SIG_alg_qruov_3q127L3aes "QRUOV-3q127L3-aes"
+/** Algorithm identifier for QRUOV-3q127L3-shake */
+#define OQS_SIG_alg_qruov_3q127L3shake "QRUOV-3q127L3-shake"
+/** Algorithm identifier for QRUOV-3q127L10-aes */
+#define OQS_SIG_alg_qruov_3q127L10aes "QRUOV-3q127L10-aes"
+/** Algorithm identifier for QRUOV-3q127L10-shake */
+#define OQS_SIG_alg_qruov_3q127L10shake "QRUOV-3q127L10-shake"
+/** Algorithm identifier for QRUOV-5q7L10-aes */
+#define OQS_SIG_alg_qruov_5q7L10aes "QRUOV-5q7L10-aes"
+/** Algorithm identifier for QRUOV-5q7L10-shake */
+#define OQS_SIG_alg_qruov_5q7L10shake "QRUOV-5q7L10-shake"
+/** Algorithm identifier for QRUOV-5q31L3-aes */
+#define OQS_SIG_alg_qruov_5q31L3aes "QRUOV-5q31L3-aes"
+/** Algorithm identifier for QRUOV-5q31L3-shake */
+#define OQS_SIG_alg_qruov_5q31L3shake "QRUOV-5q31L3-shake"
+/** Algorithm identifier for QRUOV-5q31L10-aes */
+#define OQS_SIG_alg_qruov_5q31L10aes "QRUOV-5q31L10-aes"
+/** Algorithm identifier for QRUOV-5q31L10-shake */
+#define OQS_SIG_alg_qruov_5q31L10shake "QRUOV-5q31L10-shake"
+/** Algorithm identifier for QRUOV-5q127L3-aes */
+#define OQS_SIG_alg_qruov_5q127L3aes "QRUOV-5q127L3-aes"
+/** Algorithm identifier for QRUOV-5q127L3-shake */
+#define OQS_SIG_alg_qruov_5q127L3shake "QRUOV-5q127L3-shake"
+/** Algorithm identifier for QRUOV-5q127L10-aes */
+#define OQS_SIG_alg_qruov_5q127L10aes "QRUOV-5q127L10-aes"
+/** Algorithm identifier for QRUOV-5q127L10-shake */
+#define OQS_SIG_alg_qruov_5q127L10shake "QRUOV-5q127L10-shake"
 /** Algorithm identifier for OV-Is */
 #define OQS_SIG_alg_uov_ov_Is "OV-Is"
 /** Algorithm identifier for OV-Ip */
@@ -114,54 +180,132 @@ extern "C" {
 #define OQS_SIG_alg_uov_ov_III_pkc_skc "OV-III-pkc-skc"
 /** Algorithm identifier for OV-V-pkc-skc */
 #define OQS_SIG_alg_uov_ov_V_pkc_skc "OV-V-pkc-skc"
-/** Algorithm identifier for SNOVA_24_5_4 */
-#define OQS_SIG_alg_snova_SNOVA_24_5_4 "SNOVA_24_5_4"
-/** Algorithm identifier for SNOVA_24_5_4_SHAKE */
-#define OQS_SIG_alg_snova_SNOVA_24_5_4_SHAKE "SNOVA_24_5_4_SHAKE"
-/** Algorithm identifier for SNOVA_24_5_4_esk */
-#define OQS_SIG_alg_snova_SNOVA_24_5_4_esk "SNOVA_24_5_4_esk"
-/** Algorithm identifier for SNOVA_24_5_4_SHAKE_esk */
-#define OQS_SIG_alg_snova_SNOVA_24_5_4_SHAKE_esk "SNOVA_24_5_4_SHAKE_esk"
-/** Algorithm identifier for SNOVA_37_17_2 */
-#define OQS_SIG_alg_snova_SNOVA_37_17_2 "SNOVA_37_17_2"
-/** Algorithm identifier for SNOVA_25_8_3 */
-#define OQS_SIG_alg_snova_SNOVA_25_8_3 "SNOVA_25_8_3"
-/** Algorithm identifier for SNOVA_56_25_2 */
-#define OQS_SIG_alg_snova_SNOVA_56_25_2 "SNOVA_56_25_2"
-/** Algorithm identifier for SNOVA_49_11_3 */
-#define OQS_SIG_alg_snova_SNOVA_49_11_3 "SNOVA_49_11_3"
-/** Algorithm identifier for SNOVA_37_8_4 */
-#define OQS_SIG_alg_snova_SNOVA_37_8_4 "SNOVA_37_8_4"
-/** Algorithm identifier for SNOVA_24_5_5 */
-#define OQS_SIG_alg_snova_SNOVA_24_5_5 "SNOVA_24_5_5"
-/** Algorithm identifier for SNOVA_60_10_4 */
-#define OQS_SIG_alg_snova_SNOVA_60_10_4 "SNOVA_60_10_4"
-/** Algorithm identifier for SNOVA_29_6_5 */
-#define OQS_SIG_alg_snova_SNOVA_29_6_5 "SNOVA_29_6_5"
-/** Algorithm identifier for mqom2_cat1_gf16_fast_r3 */
-#define OQS_SIG_alg_mqom_mqom2_cat1_gf16_fast_r3 "mqom2_cat1_gf16_fast_r3"
-/** Algorithm identifier for mqom2_cat1_gf16_fast_r5 */
-#define OQS_SIG_alg_mqom_mqom2_cat1_gf16_fast_r5 "mqom2_cat1_gf16_fast_r5"
-/** Algorithm identifier for mqom2_cat1_gf16_short_r3 */
-#define OQS_SIG_alg_mqom_mqom2_cat1_gf16_short_r3 "mqom2_cat1_gf16_short_r3"
-/** Algorithm identifier for mqom2_cat1_gf16_short_r5 */
-#define OQS_SIG_alg_mqom_mqom2_cat1_gf16_short_r5 "mqom2_cat1_gf16_short_r5"
-/** Algorithm identifier for mqom2_cat3_gf16_fast_r3 */
-#define OQS_SIG_alg_mqom_mqom2_cat3_gf16_fast_r3 "mqom2_cat3_gf16_fast_r3"
-/** Algorithm identifier for mqom2_cat3_gf16_fast_r5 */
-#define OQS_SIG_alg_mqom_mqom2_cat3_gf16_fast_r5 "mqom2_cat3_gf16_fast_r5"
-/** Algorithm identifier for mqom2_cat3_gf16_short_r3 */
-#define OQS_SIG_alg_mqom_mqom2_cat3_gf16_short_r3 "mqom2_cat3_gf16_short_r3"
-/** Algorithm identifier for mqom2_cat3_gf16_short_r5 */
-#define OQS_SIG_alg_mqom_mqom2_cat3_gf16_short_r5 "mqom2_cat3_gf16_short_r5"
-/** Algorithm identifier for mqom2_cat5_gf16_fast_r3 */
-#define OQS_SIG_alg_mqom_mqom2_cat5_gf16_fast_r3 "mqom2_cat5_gf16_fast_r3"
-/** Algorithm identifier for mqom2_cat5_gf16_fast_r5 */
-#define OQS_SIG_alg_mqom_mqom2_cat5_gf16_fast_r5 "mqom2_cat5_gf16_fast_r5"
-/** Algorithm identifier for mqom2_cat5_gf16_short_r3 */
-#define OQS_SIG_alg_mqom_mqom2_cat5_gf16_short_r3 "mqom2_cat5_gf16_short_r3"
-/** Algorithm identifier for mqom2_cat5_gf16_short_r5 */
-#define OQS_SIG_alg_mqom_mqom2_cat5_gf16_short_r5 "mqom2_cat5_gf16_short_r5"
+/** Algorithm identifier for SNOVA_I_K */
+#define OQS_SIG_alg_snova_SNOVA_I_K "SNOVA_I_K"
+/** Algorithm identifier for SNOVA_I_K_AES */
+#define OQS_SIG_alg_snova_SNOVA_I_K_AES "SNOVA_I_K_AES"
+/** Algorithm identifier for SNOVA_I_B */
+#define OQS_SIG_alg_snova_SNOVA_I_B "SNOVA_I_B"
+/** Algorithm identifier for SNOVA_I_B_AES */
+#define OQS_SIG_alg_snova_SNOVA_I_B_AES "SNOVA_I_B_AES"
+/** Algorithm identifier for SNOVA_I_S */
+#define OQS_SIG_alg_snova_SNOVA_I_S "SNOVA_I_S"
+/** Algorithm identifier for SNOVA_I_S_AES */
+#define OQS_SIG_alg_snova_SNOVA_I_S_AES "SNOVA_I_S_AES"
+/** Algorithm identifier for SNOVA_III_K */
+#define OQS_SIG_alg_snova_SNOVA_III_K "SNOVA_III_K"
+/** Algorithm identifier for SNOVA_III_K_AES */
+#define OQS_SIG_alg_snova_SNOVA_III_K_AES "SNOVA_III_K_AES"
+/** Algorithm identifier for SNOVA_III_B */
+#define OQS_SIG_alg_snova_SNOVA_III_B "SNOVA_III_B"
+/** Algorithm identifier for SNOVA_III_B_AES */
+#define OQS_SIG_alg_snova_SNOVA_III_B_AES "SNOVA_III_B_AES"
+/** Algorithm identifier for SNOVA_III_S */
+#define OQS_SIG_alg_snova_SNOVA_III_S "SNOVA_III_S"
+/** Algorithm identifier for SNOVA_III_S_AES */
+#define OQS_SIG_alg_snova_SNOVA_III_S_AES "SNOVA_III_S_AES"
+/** Algorithm identifier for SNOVA_V_K */
+#define OQS_SIG_alg_snova_SNOVA_V_K "SNOVA_V_K"
+/** Algorithm identifier for SNOVA_V_K_AES */
+#define OQS_SIG_alg_snova_SNOVA_V_K_AES "SNOVA_V_K_AES"
+/** Algorithm identifier for SNOVA_V_B */
+#define OQS_SIG_alg_snova_SNOVA_V_B "SNOVA_V_B"
+/** Algorithm identifier for SNOVA_V_B_AES */
+#define OQS_SIG_alg_snova_SNOVA_V_B_AES "SNOVA_V_B_AES"
+/** Algorithm identifier for SNOVA_V_S */
+#define OQS_SIG_alg_snova_SNOVA_V_S "SNOVA_V_S"
+/** Algorithm identifier for SNOVA_V_S_AES */
+#define OQS_SIG_alg_snova_SNOVA_V_S_AES "SNOVA_V_S_AES"
+/** Algorithm identifier for mqom3_cat1_gf16_fast_ct */
+#define OQS_SIG_alg_mqom_mqom3_cat1_gf16_fast_ct "mqom3_cat1_gf16_fast_ct"
+/** Algorithm identifier for mqom3_cat1_gf16_fast_ot */
+#define OQS_SIG_alg_mqom_mqom3_cat1_gf16_fast_ot "mqom3_cat1_gf16_fast_ot"
+/** Algorithm identifier for mqom3_cat1_gf16_short_ct */
+#define OQS_SIG_alg_mqom_mqom3_cat1_gf16_short_ct "mqom3_cat1_gf16_short_ct"
+/** Algorithm identifier for mqom3_cat1_gf16_short_ot */
+#define OQS_SIG_alg_mqom_mqom3_cat1_gf16_short_ot "mqom3_cat1_gf16_short_ot"
+/** Algorithm identifier for mqom3_cat1_gf2_shorter_ct */
+#define OQS_SIG_alg_mqom_mqom3_cat1_gf2_shorter_ct "mqom3_cat1_gf2_shorter_ct"
+/** Algorithm identifier for mqom3_cat1_gf2_shorter_ot */
+#define OQS_SIG_alg_mqom_mqom3_cat1_gf2_shorter_ot "mqom3_cat1_gf2_shorter_ot"
+/** Algorithm identifier for mqom3_cat3_gf16_fast_ct */
+#define OQS_SIG_alg_mqom_mqom3_cat3_gf16_fast_ct "mqom3_cat3_gf16_fast_ct"
+/** Algorithm identifier for mqom3_cat3_gf16_fast_ot */
+#define OQS_SIG_alg_mqom_mqom3_cat3_gf16_fast_ot "mqom3_cat3_gf16_fast_ot"
+/** Algorithm identifier for mqom3_cat3_gf16_short_ct */
+#define OQS_SIG_alg_mqom_mqom3_cat3_gf16_short_ct "mqom3_cat3_gf16_short_ct"
+/** Algorithm identifier for mqom3_cat3_gf16_short_ot */
+#define OQS_SIG_alg_mqom_mqom3_cat3_gf16_short_ot "mqom3_cat3_gf16_short_ot"
+/** Algorithm identifier for mqom3_cat3_gf2_shorter_ct */
+#define OQS_SIG_alg_mqom_mqom3_cat3_gf2_shorter_ct "mqom3_cat3_gf2_shorter_ct"
+/** Algorithm identifier for mqom3_cat3_gf2_shorter_ot */
+#define OQS_SIG_alg_mqom_mqom3_cat3_gf2_shorter_ot "mqom3_cat3_gf2_shorter_ot"
+/** Algorithm identifier for mqom3_cat5_gf16_fast_ct */
+#define OQS_SIG_alg_mqom_mqom3_cat5_gf16_fast_ct "mqom3_cat5_gf16_fast_ct"
+/** Algorithm identifier for mqom3_cat5_gf16_fast_ot */
+#define OQS_SIG_alg_mqom_mqom3_cat5_gf16_fast_ot "mqom3_cat5_gf16_fast_ot"
+/** Algorithm identifier for mqom3_cat5_gf16_short_ct */
+#define OQS_SIG_alg_mqom_mqom3_cat5_gf16_short_ct "mqom3_cat5_gf16_short_ct"
+/** Algorithm identifier for mqom3_cat5_gf16_short_ot */
+#define OQS_SIG_alg_mqom_mqom3_cat5_gf16_short_ot "mqom3_cat5_gf16_short_ot"
+/** Algorithm identifier for mqom3_cat5_gf2_shorter_ct */
+#define OQS_SIG_alg_mqom_mqom3_cat5_gf2_shorter_ct "mqom3_cat5_gf2_shorter_ct"
+/** Algorithm identifier for mqom3_cat5_gf2_shorter_ot */
+#define OQS_SIG_alg_mqom_mqom3_cat5_gf2_shorter_ot "mqom3_cat5_gf2_shorter_ot"
+/** Algorithm identifier for SDitH3-L1-gf2-short */
+#define OQS_SIG_alg_sdith_l1_gf2_short "SDitH3-L1-gf2-short"
+/** Algorithm identifier for SDitH3-L1-gf2-short-cipherpow */
+#define OQS_SIG_alg_sdith_l1_gf2_short_cipherpow "SDitH3-L1-gf2-short-cipherpow"
+/** Algorithm identifier for SDitH3-L1-gf2-fast */
+#define OQS_SIG_alg_sdith_l1_gf2_fast "SDitH3-L1-gf2-fast"
+/** Algorithm identifier for SDitH3-L1-gf2-fast-cipherpow */
+#define OQS_SIG_alg_sdith_l1_gf2_fast_cipherpow "SDitH3-L1-gf2-fast-cipherpow"
+/** Algorithm identifier for SDitH3-L3-gf2-short */
+#define OQS_SIG_alg_sdith_l3_gf2_short "SDitH3-L3-gf2-short"
+/** Algorithm identifier for SDitH3-L3-gf2-short-cipherpow */
+#define OQS_SIG_alg_sdith_l3_gf2_short_cipherpow "SDitH3-L3-gf2-short-cipherpow"
+/** Algorithm identifier for SDitH3-L3-gf2-fast */
+#define OQS_SIG_alg_sdith_l3_gf2_fast "SDitH3-L3-gf2-fast"
+/** Algorithm identifier for SDitH3-L3-gf2-fast-cipherpow */
+#define OQS_SIG_alg_sdith_l3_gf2_fast_cipherpow "SDitH3-L3-gf2-fast-cipherpow"
+/** Algorithm identifier for SDitH3-L5-gf2-short */
+#define OQS_SIG_alg_sdith_l5_gf2_short "SDitH3-L5-gf2-short"
+/** Algorithm identifier for SDitH3-L5-gf2-short-cipherpow */
+#define OQS_SIG_alg_sdith_l5_gf2_short_cipherpow "SDitH3-L5-gf2-short-cipherpow"
+/** Algorithm identifier for SDitH3-L5-gf2-fast */
+#define OQS_SIG_alg_sdith_l5_gf2_fast "SDitH3-L5-gf2-fast"
+/** Algorithm identifier for SDitH3-L5-gf2-fast-cipherpow */
+#define OQS_SIG_alg_sdith_l5_gf2_fast_cipherpow "SDitH3-L5-gf2-fast-cipherpow"
+/** Algorithm identifier for SQIsign-p324-3 */
+#define OQS_SIG_alg_sqisign_p324_3 "SQIsign-p324-3"
+/** Algorithm identifier for SQIsign-p500-27 */
+#define OQS_SIG_alg_sqisign_p500_27 "SQIsign-p500-27"
+/** Algorithm identifier for SQIsign-p664-17 */
+#define OQS_SIG_alg_sqisign_p664_17 "SQIsign-p664-17"
+/** Algorithm identifier for FAEST-128S */
+#define OQS_SIG_alg_faest_128s "FAEST-128S"
+/** Algorithm identifier for FAEST-128F */
+#define OQS_SIG_alg_faest_128f "FAEST-128F"
+/** Algorithm identifier for FAEST-EM-128S */
+#define OQS_SIG_alg_faest_em_128s "FAEST-EM-128S"
+/** Algorithm identifier for FAEST-EM-128F */
+#define OQS_SIG_alg_faest_em_128f "FAEST-EM-128F"
+/** Algorithm identifier for FAEST-192S */
+#define OQS_SIG_alg_faest_192s "FAEST-192S"
+/** Algorithm identifier for FAEST-192F */
+#define OQS_SIG_alg_faest_192f "FAEST-192F"
+/** Algorithm identifier for FAEST-EM-192S */
+#define OQS_SIG_alg_faest_em_192s "FAEST-EM-192S"
+/** Algorithm identifier for FAEST-EM-192F */
+#define OQS_SIG_alg_faest_em_192f "FAEST-EM-192F"
+/** Algorithm identifier for FAEST-256S */
+#define OQS_SIG_alg_faest_256s "FAEST-256S"
+/** Algorithm identifier for FAEST-256F */
+#define OQS_SIG_alg_faest_256f "FAEST-256F"
+/** Algorithm identifier for FAEST-EM-256S */
+#define OQS_SIG_alg_faest_em_256s "FAEST-EM-256S"
+/** Algorithm identifier for FAEST-EM-256F */
+#define OQS_SIG_alg_faest_em_256f "FAEST-EM-256F"
 ///// OQS_COPY_FROM_UPSTREAM_FRAGMENT_ALG_IDENTIFIER_END
 ///// OQS_COPY_FROM_SLH_DSA_FRAGMENT_ALGID_START
 /** Algorithm identifier for slh_dsa_pure_sha2_128s */
@@ -486,7 +630,7 @@ extern "C" {
 ///// OQS_COPY_FROM_UPSTREAM_FRAGMENT_ALGS_LENGTH_START
 
 /** Number of algorithm identifiers above. */
-#define OQS_SIG_algs_length 65 + OQS_SIG_SLH_DSA_algs_length
+#define OQS_SIG_algs_length 137 + OQS_SIG_SLH_DSA_algs_length
 ///// OQS_COPY_FROM_UPSTREAM_FRAGMENT_ALGS_LENGTH_END
 
 /**
@@ -657,9 +801,15 @@ OQS_API OQS_STATUS OQS_SIG_keypair(const OQS_SIG *sig, uint8_t *public_key, uint
 /**
  * Signature generation algorithm.
  *
- * Caller is responsible for allocating sufficient memory for `signnature`,
+ * Caller is responsible for allocating sufficient memory for `signature`,
  * based on the `length_*` members in this object or the per-scheme
  * compile-time macros `OQS_SIG_*_length_*`.
+ *
+ * Caller is also responsible for ensuring that `secret_key` is exactly
+ * `length_secret_key` bytes long. This function cannot check the length of
+ * `secret_key`: a shorter buffer causes an out-of-bounds read, and a secret key
+ * of the wrong length (for example, one for a different parameter set) may not
+ * be detected.
  *
  * @param[in] sig The OQS_SIG object representing the signature scheme.
  * @param[out] signature The signature on the message represented as a byte string.
@@ -678,6 +828,12 @@ OQS_API OQS_STATUS OQS_SIG_sign(const OQS_SIG *sig, uint8_t *signature, size_t *
  * based on the `length_*` members in this object or the per-scheme
  * compile-time macros `OQS_SIG_*_length_*`.
  *
+ * Caller is also responsible for ensuring that `secret_key` is exactly
+ * `length_secret_key` bytes long. This function cannot check the length of
+ * `secret_key`: a shorter buffer causes an out-of-bounds read, and a secret key
+ * of the wrong length (for example, one for a different parameter set) may not
+ * be detected.
+ *
  * @param[in] sig The OQS_SIG object representing the signature scheme.
  * @param[out] signature The signature on the message represented as a byte string.
  * @param[out] signature_len The actual length of the signature. May be smaller than `length_signature` for some algorithms since some algorithms have variable length signatures.
@@ -693,6 +849,13 @@ OQS_API OQS_STATUS OQS_SIG_sign_with_ctx_str(const OQS_SIG *sig, uint8_t *signat
 /**
  * Signature verification algorithm.
  *
+ * Caller is responsible for ensuring that `public_key` is exactly
+ * `length_public_key` bytes long, based on the `length_*` members in this object
+ * or the per-scheme compile-time macros `OQS_SIG_*_length_*`. This function
+ * cannot check the length of `public_key`: a shorter buffer causes an
+ * out-of-bounds read, and a public key of the wrong length (for example, one for
+ * a different parameter set) may not be detected.
+ *
  * @param[in] sig The OQS_SIG object representing the signature scheme.
  * @param[in] message The message represented as a byte string.
  * @param[in] message_len The length of the message.
@@ -705,6 +868,13 @@ OQS_API OQS_STATUS OQS_SIG_verify(const OQS_SIG *sig, const uint8_t *message, si
 
 /**
  * Signature verification algorithm, with custom context string.
+ *
+ * Caller is responsible for ensuring that `public_key` is exactly
+ * `length_public_key` bytes long, based on the `length_*` members in this object
+ * or the per-scheme compile-time macros `OQS_SIG_*_length_*`. This function
+ * cannot check the length of `public_key`: a shorter buffer causes an
+ * out-of-bounds read, and a public key of the wrong length (for example, one for
+ * a different parameter set) may not be detected.
  *
  * @param[in] sig The OQS_SIG object representing the signature scheme.
  * @param[in] message The message represented as a byte string.
@@ -746,6 +916,9 @@ OQS_API bool OQS_SIG_supports_ctx_str(const char *alg_name);
 #ifdef OQS_ENABLE_SIG_CROSS
 #include <oqs/sig_cross.h>
 #endif /* OQS_ENABLE_SIG_CROSS */
+#ifdef OQS_ENABLE_SIG_QRUOV
+#include <oqs/sig_qruov.h>
+#endif /* OQS_ENABLE_SIG_QRUOV */
 #ifdef OQS_ENABLE_SIG_UOV
 #include <oqs/sig_uov.h>
 #endif /* OQS_ENABLE_SIG_UOV */
@@ -755,6 +928,15 @@ OQS_API bool OQS_SIG_supports_ctx_str(const char *alg_name);
 #ifdef OQS_ENABLE_SIG_MQOM
 #include <oqs/sig_mqom.h>
 #endif /* OQS_ENABLE_SIG_MQOM */
+#ifdef OQS_ENABLE_SIG_SDITH
+#include <oqs/sig_sdith.h>
+#endif /* OQS_ENABLE_SIG_SDITH */
+#ifdef OQS_ENABLE_SIG_SQISIGN
+#include <oqs/sig_sqisign.h>
+#endif /* OQS_ENABLE_SIG_SQISIGN */
+#ifdef OQS_ENABLE_SIG_FAEST
+#include <oqs/sig_faest.h>
+#endif /* OQS_ENABLE_SIG_FAEST */
 ///// OQS_COPY_FROM_UPSTREAM_FRAGMENT_INCLUDE_END
 ///// OQS_COPY_FROM_SLH_DSA_FRAGMENT_INCLUDE_START
 #ifdef OQS_ENABLE_SIG_SLH_DSA

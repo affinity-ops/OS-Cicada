@@ -24,7 +24,9 @@ func main() {
 	}
 
 	fmt.Println("[*] Generating Ed25519 Classical Keys...")
-	fmt.Println("[*] Generating ML-DSA-65 Post-Quantum Keys...")
+	fmt.Println("[*] Generating ML-DSA-87 Post-Quantum Keys (FIPS 204 Category 5)...")
+	fmt.Println("[*] Generating SLH-DSA-SHA2-256s Cross-Family Root Keys (FIPS 205 Category 5)...")
+	fmt.Println("[*] Generating ML-DSA-65 Backward-Compatible Keys (FIPS 204 Category 3)...")
 	
 	kp, err := crypto.GenerateMasterKeys()
 	if err != nil {

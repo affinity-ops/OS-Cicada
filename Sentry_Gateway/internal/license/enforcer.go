@@ -28,6 +28,16 @@ const (
 	masterMLDSA65Pub = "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"
 )
 
+// MasterPublicKeys holds the classical and cross-family post-quantum root
+// public keys used to verify SignedLicense envelopes.
+type MasterPublicKeys struct {
+	Ed25519Pub string
+	MLDSA87Pub string
+	MLDSA65Pub string
+	SLHDSAPub  string
+	SLHDSAAlg  string // defaults to pqc.DefaultRootStepUpAlg ("SLH-DSA-SHA2-256s")
+}
+
 // ActiveLicense holds the verified entitlements for the currently running node.
 var ActiveLicense *LicenseClaims
 
@@ -46,7 +56,104 @@ type LicenseClaims struct {
 type SignedLicense struct {
 	PayloadB64       string `json:"payload"`
 	SignatureEd25519 string `json:"sig_ed25519"`
-	SignatureMLDSA65 string `json:"sig_mldsa65"`
+	PqcSigAlg        string `json:"pqc_sig_alg,omitempty"`
+	SignatureMLDSA87 string `json:"sig_mldsa87,omitempty"`
+	SLHDSAAlg        string `json:"slh_dsa_alg,omitempty"`
+	SignatureSLHDSA  string `json:"sig_slh_dsa,omitempty"`
+	SignatureMLDSA65 string `json:"sig_mldsa65,omitempty"`
+}
+
+// DefaultMasterPublicKeys returns the embedded master public keys plus any
+// ML-DSA-87 / SLH-DSA root public keys configured for key rotation.
+func DefaultMasterPublicKeys() MasterPublicKeys {
+	return MasterPublicKeys{
+		Ed25519Pub: masterEd25519Pub,
+		MLDSA87Pub: strings.TrimSpace(os.Getenv("CICADA_LICENSE_MASTER_MLDSA87_PUB")),
+		MLDSA65Pub: masterMLDSA65Pub,
+		SLHDSAPub:  strings.TrimSpace(os.Getenv("CICADA_LICENSE_MASTER_SLHDSA_PUB")),
+		SLHDSAAlg:  strings.TrimSpace(os.Getenv("CICADA_LICENSE_MASTER_SLHDSA_ALG")),
+	}
+}
+
+// VerifySignedLicense verifies Ed25519 AND post-quantum signatures (ML-DSA-87
+// preferred, ML-DSA-65 backward-compatible unless CICADA_MIN_PQC_LEVEL=87, plus
+// independent SLH-DSA FIPS 205 cross-family root verification whenever an
+// SLH-DSA root key is configured or an SLH-DSA signature is attached).
+//
+// Fail-closed: classical-only (Ed25519-only) licenses are ALWAYS rejected.
+func VerifySignedLicense(lic *SignedLicense, keys MasterPublicKeys, now time.Time) (*LicenseClaims, error) {
+	if lic == nil {
+		return nil, errors.New("license is nil")
+	}
+
+	payloadBytes, err := base64.StdEncoding.DecodeString(lic.PayloadB64)
+	if err != nil {
+		return nil, fmt.Errorf("license payload encoding invalid: %w", err)
+	}
+
+	edPubBytes, err := base64.StdEncoding.DecodeString(keys.Ed25519Pub)
+	if err != nil || len(edPubBytes) != ed25519.PublicKeySize {
+		return nil, errors.New("master Ed25519 public key is invalid")
+	}
+	sigBytes, sigErr := base64.StdEncoding.DecodeString(lic.SignatureEd25519)
+	if sigErr != nil || !ed25519.Verify(ed25519.PublicKey(edPubBytes), payloadBytes, sigBytes) {
+		return nil, errors.New("classical Ed25519 verification FAILED — license tampered or forged")
+	}
+
+	var primaryAlg, primaryPub, primarySig string
+	switch {
+	case keys.MLDSA87Pub != "":
+		primaryAlg = pqc.AlgMLDSA87
+		primaryPub = keys.MLDSA87Pub
+		primarySig = lic.SignatureMLDSA87
+		if primarySig == "" {
+			return nil, errors.New("post-quantum ML-DSA-87 signature missing — downgrade rejected")
+		}
+	case lic.SignatureMLDSA87 != "":
+		return nil, errors.New("license carries ML-DSA-87 signature but no ML-DSA-87 master public key is configured")
+	case lic.SignatureMLDSA65 != "":
+		primaryAlg = pqc.AlgMLDSA65
+		primaryPub = keys.MLDSA65Pub
+		primarySig = lic.SignatureMLDSA65
+	default:
+		return nil, errors.New("classical-only license rejected — post-quantum signature required")
+	}
+
+	if keys.SLHDSAPub != "" || lic.SignatureSLHDSA != "" {
+		if keys.SLHDSAPub == "" {
+			return nil, errors.New("license carries SLH-DSA signature but no SLH-DSA master public key is configured")
+		}
+		if lic.SignatureSLHDSA == "" {
+			return nil, errors.New("cross-family SLH-DSA root signature required but missing")
+		}
+		slhAlg := lic.SLHDSAAlg
+		if slhAlg == "" {
+			slhAlg = keys.SLHDSAAlg
+		}
+		if slhAlg == "" {
+			slhAlg = pqc.DefaultRootStepUpAlg
+		}
+		if err := pqc.VerifyCrossFamily(
+			primaryAlg, primaryPub, primarySig,
+			slhAlg, keys.SLHDSAPub, lic.SignatureSLHDSA,
+			payloadBytes, nil,
+		); err != nil {
+			return nil, fmt.Errorf("cross-family PQC license verification FAILED: %w", err)
+		}
+	} else {
+		if err := pqc.VerifyAgile(primaryAlg, primaryPub, payloadBytes, nil, primarySig); err != nil {
+			return nil, fmt.Errorf("post-quantum %s verification FAILED: %w", primaryAlg, err)
+		}
+	}
+
+	var claims LicenseClaims
+	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+		return nil, fmt.Errorf("could not parse verified license claims: %w", err)
+	}
+	if err := ValidateClaims(&claims, now); err != nil {
+		return nil, err
+	}
+	return &claims, nil
 }
 
 // ValidateClaims enforces temporal and structural license invariants:
@@ -116,40 +223,12 @@ func Enforce(licensePath string) error {
 		return fmt.Errorf("license file is corrupt or invalid JSON: %w", err)
 	}
 
-	// 1. Reconstruct the payload bytes
-	payloadBytes, err := base64.StdEncoding.DecodeString(lic.PayloadB64)
+	claims, err := VerifySignedLicense(&lic, DefaultMasterPublicKeys(), time.Now().UTC())
 	if err != nil {
-		return fmt.Errorf("license payload encoding invalid: %w", err)
-	}
-
-	// 2. Verify Classical Ed25519 Signature
-	edPubBytes, err := base64.StdEncoding.DecodeString(masterEd25519Pub)
-	if err != nil {
-		return errors.New("hardcoded Ed25519 public key is invalid")
-	}
-
-	sigBytes, sigErr := base64.StdEncoding.DecodeString(lic.SignatureEd25519)
-	if sigErr != nil || !ed25519.Verify(ed25519.PublicKey(edPubBytes), payloadBytes, sigBytes) {
-		return errors.New("classical Ed25519 verification FAILED — license tampered or forged")
-	}
-
-	// 3. Verify Post-Quantum ML-DSA-65 Signature
-	if err := pqc.VerifyMLDSA65(masterMLDSA65Pub, payloadBytes, lic.SignatureMLDSA65); err != nil {
-		return fmt.Errorf("post-quantum ML-DSA-65 verification FAILED: %w", err)
-	}
-
-	// 4. Parse the claims
-	var claims LicenseClaims
-	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
-		return fmt.Errorf("could not parse verified license claims: %w", err)
-	}
-
-	// 5. Validate IssuedAt future skew, expiration, and tier invariants
-	if err := ValidateClaims(&claims, time.Now().UTC()); err != nil {
 		return err
 	}
 
-	ActiveLicense = &claims
+	ActiveLicense = claims
 
 	log.Printf("[LICENSING] ✅ Cryptographic verification passed. PQC Hybrid signatures valid.")
 	log.Printf("[LICENSING] ✅ License active for Tenant: %s (Tier: %s, LicenseTier: %s, Max Agents: %d, Expires: %s)",

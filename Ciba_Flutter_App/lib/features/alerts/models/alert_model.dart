@@ -25,6 +25,11 @@ class HitlAlert {
   final QuorumStatus? quorum;
   final String? reasoningTraceUrl;
   final String payloadHash;
+  final bool requireStepUpPqc;
+  final bool tainted;
+  final double riskScore;
+  final String mlKemAlg;
+  final String mlKemCiphertext;
 
   HitlAlert({
     required this.holdRef,
@@ -46,6 +51,11 @@ class HitlAlert {
     this.quorum,
     this.reasoningTraceUrl,
     this.payloadHash = '',
+    this.requireStepUpPqc = false,
+    this.tainted = false,
+    this.riskScore = 0.0,
+    this.mlKemAlg = '',
+    this.mlKemCiphertext = '',
   });
 
   factory HitlAlert.fromJson(Map<String, dynamic> json) {
@@ -72,6 +82,11 @@ class HitlAlert {
       quorum: json['quorum'] != null ? QuorumStatus.fromJson(json['quorum']) : null,
       reasoningTraceUrl: json['reasoning_trace_url'],
       payloadHash: (json['hold_payload_hash'] ?? json['payload_hash'] ?? '').toString(),
+      requireStepUpPqc: json['require_step_up_pqc'] == true,
+      tainted: json['tainted'] == true,
+      riskScore: (json['risk_score'] ?? 0).toDouble(),
+      mlKemAlg: (json['ml_kem_alg'] ?? '').toString(),
+      mlKemCiphertext: (json['ml_kem_ciphertext'] ?? '').toString(),
     );
   }
 
@@ -79,6 +94,11 @@ class HitlAlert {
   Duration get timeRemaining => expiresAt.difference(DateTime.now().toUtc());
   bool get isBelowTrustThreshold => trustScore < trustThreshold;
   bool get requiresQuorum => quorum != null && quorum!.requiredVotes > 1;
+  bool get requiresStepUpPqc =>
+      requireStepUpPqc ||
+      tainted ||
+      severity == AlertSeverity.critical ||
+      riskScore >= 0.8;
 }
 
 enum AlertSeverity {

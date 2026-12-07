@@ -1,24 +1,18 @@
 /*
  * Cicada Aegis — liboqs JNI Bridge
  *
- * JNI native methods for ML-DSA-65 (FIPS 204) and ML-KEM-768 (FIPS 203)
- * called from MainActivity.kt via System.loadLibrary("oqs_jni").
+ * JNI native methods for post-quantum digital signatures and KEM:
+ *   - ML-DSA-87 (FIPS 204 Category 5 — default routine signature)
+ *   - ML-DSA-65 (FIPS 204 Category 3 — backward-compatible legacy signature)
+ *   - SLH-DSA-SHA2-128f (FIPS 205 — stateless hash-based cross-family step-up)
+ *   - ML-KEM-1024 (FIPS 203 Category 5 — default KEM)
+ *   - ML-KEM-768 (FIPS 203 Category 3 — backward-compatible legacy KEM)
  *
- * Build with CMake (via android/app/build.gradle.kts):
- *   android {
- *       externalNativeBuild {
- *           cmake { path = file("src/main/cpp/CMakeLists.txt") }
- *       }
- *   }
- *
- * Prerequisites:
- *   - liboqs cross-compiled for Android ARM64 (scripts/build_liboqs_android.sh)
- *   - liboqs.a in src/main/cpp/liboqs/lib/arm64-v8a/
- *   - liboqs headers in src/main/cpp/liboqs/include/oqs/
+ * Called from MainActivity.kt via System.loadLibrary("oqs_jni").
  *
  * Security invariants:
  *   - All fixed-size key, ciphertext, and signature lengths are validated
- *     before acquiring JNI array elements or invoking liboqs.
+ *     (len == expected_len) before acquiring JNI array elements or invoking liboqs.
  *   - Every JNI call and native allocation is checked for NULL / pending
  *     exceptions before continuing.
  *   - Secret keys, shared secrets, and signature buffers are zero-wiped with
@@ -28,6 +22,7 @@
 
 #include <jni.h>
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <oqs/oqs.h>
@@ -36,7 +31,7 @@
  * JNI function name prefix for com.cicada.aegis.aegis_ciba_companion.MainActivity.
  * JNI encodes underscores in package names as _1, so:
  *   com.cicada.aegis.aegis_ciba_companion.MainActivity
- *   → Java_com_cicada_aegis_aegis_1ciba_1companion_MainActivity_<method>
+ *   -> Java_com_cicada_aegis_aegis_1ciba_1companion_MainActivity_<method>
  */
 #define JNI_FN(method) Java_com_cicada_aegis_aegis_1ciba_1companion_MainActivity_##method
 
@@ -51,14 +46,21 @@ static void throw_exception(JNIEnv *env, const char *class_name, const char *mes
     }
 }
 
-/* ── ML-DSA-65 (FIPS 204) ───────────────────────────────────────────────── */
+static void throw_exception_fmt(JNIEnv *env, const char *class_name, const char *fmt, const char *alg) {
+    char msg[160];
+    snprintf(msg, sizeof(msg), fmt, alg);
+    throw_exception(env, class_name, msg);
+}
 
-JNIEXPORT jbyteArray JNICALL
-JNI_FN(nativeMlDsa65Sign)(
-    JNIEnv *env, jclass cls,
-    jbyteArray jmessage, jbyteArray jsecretKey
+/* ── Generic Hardened Signature Helpers ─────────────────────────────────── */
+
+static jbyteArray jni_sig_sign(
+    JNIEnv *env,
+    const char *alg_name,
+    const char *display_name,
+    jbyteArray jmessage,
+    jbyteArray jsecretKey
 ) {
-    (void)cls;
     OQS_SIG *sig = NULL;
     jbyte *msg = NULL;
     jbyte *sk = NULL;
@@ -78,10 +80,10 @@ JNI_FN(nativeMlDsa65Sign)(
         goto cleanup;
     }
 
-    sig = OQS_SIG_new(OQS_SIG_alg_ml_dsa_65);
+    sig = OQS_SIG_new(alg_name);
     if (!sig) {
-        throw_exception(env, "java/lang/RuntimeException",
-                        "Failed to initialize ML-DSA-65");
+        throw_exception_fmt(env, "java/lang/RuntimeException",
+                            "Failed to initialize %s", display_name);
         goto cleanup;
     }
 
@@ -100,8 +102,14 @@ JNI_FN(nativeMlDsa65Sign)(
         goto cleanup;
     }
     if (sk_len < 0 || (size_t)sk_len != sig->length_secret_key) {
-        throw_exception(env, "java/lang/IllegalArgumentException",
-                        "Invalid ML-DSA-65 secret key length");
+        throw_exception_fmt(env, "java/lang/IllegalArgumentException",
+                            "Invalid %s secret key length", display_name);
+        goto cleanup;
+    }
+
+    if (sig->length_signature == 0 || sig->length_signature > (size_t)INT_MAX) {
+        throw_exception_fmt(env, "java/lang/RuntimeException",
+                            "%s signature length exceeds JNI bounds", display_name);
         goto cleanup;
     }
 
@@ -120,8 +128,8 @@ JNI_FN(nativeMlDsa65Sign)(
 
     signature = (uint8_t *)malloc(sig->length_signature);
     if (!signature) {
-        throw_exception(env, "java/lang/OutOfMemoryError",
-                        "Failed to allocate ML-DSA-65 signature buffer");
+        throw_exception_fmt(env, "java/lang/OutOfMemoryError",
+                            "Failed to allocate %s signature buffer", display_name);
         goto cleanup;
     }
 
@@ -130,10 +138,11 @@ JNI_FN(nativeMlDsa65Sign)(
             (const uint8_t *)msg, (size_t)msg_len,
             (const uint8_t *)sk
         ) != OQS_SUCCESS ||
+        sig_len == 0 ||
         sig_len > sig->length_signature ||
         sig_len > (size_t)INT_MAX) {
-        throw_exception(env, "java/lang/RuntimeException",
-                        "ML-DSA-65 signing failed");
+        throw_exception_fmt(env, "java/lang/RuntimeException",
+                            "%s signing failed", display_name);
         goto cleanup;
     }
 
@@ -171,12 +180,14 @@ cleanup:
     return result;
 }
 
-JNIEXPORT jboolean JNICALL
-JNI_FN(nativeMlDsa65Verify)(
-    JNIEnv *env, jclass cls,
-    jbyteArray jmessage, jbyteArray jsignature, jbyteArray jpublicKey
+static jboolean jni_sig_verify(
+    JNIEnv *env,
+    const char *alg_name,
+    const char *display_name,
+    jbyteArray jmessage,
+    jbyteArray jsignature,
+    jbyteArray jpublicKey
 ) {
-    (void)cls;
     OQS_SIG *sig = NULL;
     jbyte *msg = NULL;
     jbyte *sigbuf = NULL;
@@ -195,10 +206,10 @@ JNI_FN(nativeMlDsa65Verify)(
         goto cleanup;
     }
 
-    sig = OQS_SIG_new(OQS_SIG_alg_ml_dsa_65);
+    sig = OQS_SIG_new(alg_name);
     if (!sig) {
-        throw_exception(env, "java/lang/RuntimeException",
-                        "Failed to initialize ML-DSA-65");
+        throw_exception_fmt(env, "java/lang/RuntimeException",
+                            "Failed to initialize %s", display_name);
         goto cleanup;
     }
 
@@ -220,14 +231,15 @@ JNI_FN(nativeMlDsa65Verify)(
                         "Invalid message length");
         goto cleanup;
     }
-    if (sig_len <= 0 || (size_t)sig_len > sig->length_signature) {
-        throw_exception(env, "java/lang/IllegalArgumentException",
-                        "Invalid ML-DSA-65 signature length");
+    /* FIPS 204 (ML-DSA) and FIPS 205 (SLH-DSA) have exact fixed signature sizes. */
+    if (sig_len <= 0 || (size_t)sig_len != sig->length_signature) {
+        throw_exception_fmt(env, "java/lang/IllegalArgumentException",
+                            "Invalid %s signature length", display_name);
         goto cleanup;
     }
     if (pk_len < 0 || (size_t)pk_len != sig->length_public_key) {
-        throw_exception(env, "java/lang/IllegalArgumentException",
-                        "Invalid ML-DSA-65 public key length");
+        throw_exception_fmt(env, "java/lang/IllegalArgumentException",
+                            "Invalid %s public key length", display_name);
         goto cleanup;
     }
 
@@ -275,9 +287,11 @@ cleanup:
     return result;
 }
 
-JNIEXPORT jobjectArray JNICALL
-JNI_FN(nativeMlDsa65Keygen)(JNIEnv *env, jclass cls) {
-    (void)cls;
+static jobjectArray jni_sig_keygen(
+    JNIEnv *env,
+    const char *alg_name,
+    const char *display_name
+) {
     OQS_SIG *sig = NULL;
     uint8_t *pk = NULL;
     uint8_t *sk = NULL;
@@ -291,31 +305,31 @@ JNI_FN(nativeMlDsa65Keygen)(JNIEnv *env, jclass cls) {
         return NULL;
     }
 
-    sig = OQS_SIG_new(OQS_SIG_alg_ml_dsa_65);
+    sig = OQS_SIG_new(alg_name);
     if (!sig) {
-        throw_exception(env, "java/lang/RuntimeException",
-                        "Failed to initialize ML-DSA-65");
+        throw_exception_fmt(env, "java/lang/RuntimeException",
+                            "Failed to initialize %s", display_name);
         goto cleanup;
     }
 
     if (sig->length_public_key > (size_t)INT_MAX ||
         sig->length_secret_key > (size_t)INT_MAX) {
-        throw_exception(env, "java/lang/RuntimeException",
-                        "ML-DSA-65 key length exceeds JNI bounds");
+        throw_exception_fmt(env, "java/lang/RuntimeException",
+                            "%s key length exceeds JNI bounds", display_name);
         goto cleanup;
     }
 
     pk = (uint8_t *)malloc(sig->length_public_key);
     sk = (uint8_t *)malloc(sig->length_secret_key);
     if (!pk || !sk) {
-        throw_exception(env, "java/lang/OutOfMemoryError",
-                        "Failed to allocate ML-DSA-65 keypair buffers");
+        throw_exception_fmt(env, "java/lang/OutOfMemoryError",
+                            "Failed to allocate %s keypair buffers", display_name);
         goto cleanup;
     }
 
     if (OQS_SIG_keypair(sig, pk, sk) != OQS_SUCCESS) {
-        throw_exception(env, "java/lang/RuntimeException",
-                        "ML-DSA-65 keypair generation failed");
+        throw_exception_fmt(env, "java/lang/RuntimeException",
+                            "%s keypair generation failed", display_name);
         goto cleanup;
     }
 
@@ -394,11 +408,14 @@ cleanup:
     return result;
 }
 
-/* ── ML-KEM-768 (FIPS 203) ──────────────────────────────────────────────── */
+/* ── Generic Hardened KEM Helpers ───────────────────────────────────────── */
 
-JNIEXPORT jobjectArray JNICALL
-JNI_FN(nativeMlKem768Encaps)(JNIEnv *env, jclass cls, jbyteArray jpublicKey) {
-    (void)cls;
+static jobjectArray jni_kem_encaps(
+    JNIEnv *env,
+    const char *alg_name,
+    const char *display_name,
+    jbyteArray jpublicKey
+) {
     OQS_KEM *kem = NULL;
     jbyte *pk = NULL;
     uint8_t *ct = NULL;
@@ -419,10 +436,10 @@ JNI_FN(nativeMlKem768Encaps)(JNIEnv *env, jclass cls, jbyteArray jpublicKey) {
         goto cleanup;
     }
 
-    kem = OQS_KEM_new(OQS_KEM_alg_ml_kem_768);
+    kem = OQS_KEM_new(alg_name);
     if (!kem) {
-        throw_exception(env, "java/lang/RuntimeException",
-                        "Failed to initialize ML-KEM-768");
+        throw_exception_fmt(env, "java/lang/RuntimeException",
+                            "Failed to initialize %s", display_name);
         goto cleanup;
     }
 
@@ -431,15 +448,15 @@ JNI_FN(nativeMlKem768Encaps)(JNIEnv *env, jclass cls, jbyteArray jpublicKey) {
         goto cleanup;
     }
     if (pk_len < 0 || (size_t)pk_len != kem->length_public_key) {
-        throw_exception(env, "java/lang/IllegalArgumentException",
-                        "Invalid ML-KEM-768 public key length");
+        throw_exception_fmt(env, "java/lang/IllegalArgumentException",
+                            "Invalid %s public key length", display_name);
         goto cleanup;
     }
 
     if (kem->length_ciphertext > (size_t)INT_MAX ||
         kem->length_shared_secret > (size_t)INT_MAX) {
-        throw_exception(env, "java/lang/RuntimeException",
-                        "ML-KEM-768 output length exceeds JNI bounds");
+        throw_exception_fmt(env, "java/lang/RuntimeException",
+                            "%s output length exceeds JNI bounds", display_name);
         goto cleanup;
     }
 
@@ -453,14 +470,14 @@ JNI_FN(nativeMlKem768Encaps)(JNIEnv *env, jclass cls, jbyteArray jpublicKey) {
     ct = (uint8_t *)malloc(kem->length_ciphertext);
     ss = (uint8_t *)malloc(kem->length_shared_secret);
     if (!ct || !ss) {
-        throw_exception(env, "java/lang/OutOfMemoryError",
-                        "Failed to allocate ML-KEM-768 encapsulation buffers");
+        throw_exception_fmt(env, "java/lang/OutOfMemoryError",
+                            "Failed to allocate %s encapsulation buffers", display_name);
         goto cleanup;
     }
 
     if (OQS_KEM_encaps(kem, ct, ss, (const uint8_t *)pk) != OQS_SUCCESS) {
-        throw_exception(env, "java/lang/RuntimeException",
-                        "ML-KEM-768 encapsulation failed");
+        throw_exception_fmt(env, "java/lang/RuntimeException",
+                            "%s encapsulation failed", display_name);
         goto cleanup;
     }
 
@@ -541,12 +558,13 @@ cleanup:
     return result;
 }
 
-JNIEXPORT jbyteArray JNICALL
-JNI_FN(nativeMlKem768Decaps)(
-    JNIEnv *env, jclass cls,
-    jbyteArray jciphertext, jbyteArray jsecretKey
+static jbyteArray jni_kem_decaps(
+    JNIEnv *env,
+    const char *alg_name,
+    const char *display_name,
+    jbyteArray jciphertext,
+    jbyteArray jsecretKey
 ) {
-    (void)cls;
     OQS_KEM *kem = NULL;
     jbyte *ct = NULL;
     jbyte *sk = NULL;
@@ -565,10 +583,10 @@ JNI_FN(nativeMlKem768Decaps)(
         goto cleanup;
     }
 
-    kem = OQS_KEM_new(OQS_KEM_alg_ml_kem_768);
+    kem = OQS_KEM_new(alg_name);
     if (!kem) {
-        throw_exception(env, "java/lang/RuntimeException",
-                        "Failed to initialize ML-KEM-768");
+        throw_exception_fmt(env, "java/lang/RuntimeException",
+                            "Failed to initialize %s", display_name);
         goto cleanup;
     }
 
@@ -582,19 +600,19 @@ JNI_FN(nativeMlKem768Decaps)(
     }
 
     if (ct_len < 0 || (size_t)ct_len != kem->length_ciphertext) {
-        throw_exception(env, "java/lang/IllegalArgumentException",
-                        "Invalid ML-KEM-768 ciphertext length");
+        throw_exception_fmt(env, "java/lang/IllegalArgumentException",
+                            "Invalid %s ciphertext length", display_name);
         goto cleanup;
     }
     if (sk_len < 0 || (size_t)sk_len != kem->length_secret_key) {
-        throw_exception(env, "java/lang/IllegalArgumentException",
-                        "Invalid ML-KEM-768 secret key length");
+        throw_exception_fmt(env, "java/lang/IllegalArgumentException",
+                            "Invalid %s secret key length", display_name);
         goto cleanup;
     }
 
     if (kem->length_shared_secret > (size_t)INT_MAX) {
-        throw_exception(env, "java/lang/RuntimeException",
-                        "ML-KEM-768 shared secret length exceeds JNI bounds");
+        throw_exception_fmt(env, "java/lang/RuntimeException",
+                            "%s shared secret length exceeds JNI bounds", display_name);
         goto cleanup;
     }
 
@@ -613,8 +631,8 @@ JNI_FN(nativeMlKem768Decaps)(
 
     ss = (uint8_t *)malloc(kem->length_shared_secret);
     if (!ss) {
-        throw_exception(env, "java/lang/OutOfMemoryError",
-                        "Failed to allocate ML-KEM-768 shared secret buffer");
+        throw_exception_fmt(env, "java/lang/OutOfMemoryError",
+                            "Failed to allocate %s shared secret buffer", display_name);
         goto cleanup;
     }
 
@@ -622,8 +640,8 @@ JNI_FN(nativeMlKem768Decaps)(
             kem, ss,
             (const uint8_t *)ct, (const uint8_t *)sk
         ) != OQS_SUCCESS) {
-        throw_exception(env, "java/lang/RuntimeException",
-                        "ML-KEM-768 decapsulation failed");
+        throw_exception_fmt(env, "java/lang/RuntimeException",
+                            "%s decapsulation failed", display_name);
         goto cleanup;
     }
 
@@ -661,9 +679,11 @@ cleanup:
     return result;
 }
 
-JNIEXPORT jobjectArray JNICALL
-JNI_FN(nativeMlKem768Keygen)(JNIEnv *env, jclass cls) {
-    (void)cls;
+static jobjectArray jni_kem_keygen(
+    JNIEnv *env,
+    const char *alg_name,
+    const char *display_name
+) {
     OQS_KEM *kem = NULL;
     uint8_t *pk = NULL;
     uint8_t *sk = NULL;
@@ -677,31 +697,31 @@ JNI_FN(nativeMlKem768Keygen)(JNIEnv *env, jclass cls) {
         return NULL;
     }
 
-    kem = OQS_KEM_new(OQS_KEM_alg_ml_kem_768);
+    kem = OQS_KEM_new(alg_name);
     if (!kem) {
-        throw_exception(env, "java/lang/RuntimeException",
-                        "Failed to initialize ML-KEM-768");
+        throw_exception_fmt(env, "java/lang/RuntimeException",
+                            "Failed to initialize %s", display_name);
         goto cleanup;
     }
 
     if (kem->length_public_key > (size_t)INT_MAX ||
         kem->length_secret_key > (size_t)INT_MAX) {
-        throw_exception(env, "java/lang/RuntimeException",
-                        "ML-KEM-768 key length exceeds JNI bounds");
+        throw_exception_fmt(env, "java/lang/RuntimeException",
+                            "%s key length exceeds JNI bounds", display_name);
         goto cleanup;
     }
 
     pk = (uint8_t *)malloc(kem->length_public_key);
     sk = (uint8_t *)malloc(kem->length_secret_key);
     if (!pk || !sk) {
-        throw_exception(env, "java/lang/OutOfMemoryError",
-                        "Failed to allocate ML-KEM-768 keypair buffers");
+        throw_exception_fmt(env, "java/lang/OutOfMemoryError",
+                            "Failed to allocate %s keypair buffers", display_name);
         goto cleanup;
     }
 
     if (OQS_KEM_keypair(kem, pk, sk) != OQS_SUCCESS) {
-        throw_exception(env, "java/lang/RuntimeException",
-                        "ML-KEM-768 keypair generation failed");
+        throw_exception_fmt(env, "java/lang/RuntimeException",
+                            "%s keypair generation failed", display_name);
         goto cleanup;
     }
 
@@ -777,4 +797,128 @@ cleanup:
         OQS_KEM_free(kem);
     }
     return result;
+}
+
+/* ── ML-DSA-65 (FIPS 204 Category 3 — Legacy Backward Compatibility) ────── */
+
+JNIEXPORT jbyteArray JNICALL
+JNI_FN(nativeMlDsa65Sign)(
+    JNIEnv *env, jclass cls,
+    jbyteArray jmessage, jbyteArray jsecretKey
+) {
+    (void)cls;
+    return jni_sig_sign(env, OQS_SIG_alg_ml_dsa_65, "ML-DSA-65", jmessage, jsecretKey);
+}
+
+JNIEXPORT jboolean JNICALL
+JNI_FN(nativeMlDsa65Verify)(
+    JNIEnv *env, jclass cls,
+    jbyteArray jmessage, jbyteArray jsignature, jbyteArray jpublicKey
+) {
+    (void)cls;
+    return jni_sig_verify(env, OQS_SIG_alg_ml_dsa_65, "ML-DSA-65", jmessage, jsignature, jpublicKey);
+}
+
+JNIEXPORT jobjectArray JNICALL
+JNI_FN(nativeMlDsa65Keygen)(JNIEnv *env, jclass cls) {
+    (void)cls;
+    return jni_sig_keygen(env, OQS_SIG_alg_ml_dsa_65, "ML-DSA-65");
+}
+
+/* ── ML-DSA-87 (FIPS 204 Category 5 — Default Routine Signature) ────────── */
+
+JNIEXPORT jbyteArray JNICALL
+JNI_FN(nativeMlDsa87Sign)(
+    JNIEnv *env, jclass cls,
+    jbyteArray jmessage, jbyteArray jsecretKey
+) {
+    (void)cls;
+    return jni_sig_sign(env, OQS_SIG_alg_ml_dsa_87, "ML-DSA-87", jmessage, jsecretKey);
+}
+
+JNIEXPORT jboolean JNICALL
+JNI_FN(nativeMlDsa87Verify)(
+    JNIEnv *env, jclass cls,
+    jbyteArray jmessage, jbyteArray jsignature, jbyteArray jpublicKey
+) {
+    (void)cls;
+    return jni_sig_verify(env, OQS_SIG_alg_ml_dsa_87, "ML-DSA-87", jmessage, jsignature, jpublicKey);
+}
+
+JNIEXPORT jobjectArray JNICALL
+JNI_FN(nativeMlDsa87Keygen)(JNIEnv *env, jclass cls) {
+    (void)cls;
+    return jni_sig_keygen(env, OQS_SIG_alg_ml_dsa_87, "ML-DSA-87");
+}
+
+/* ── SLH-DSA-SHA2-128f (FIPS 205 — Stateless Hash-Based Step-Up) ────────── */
+
+JNIEXPORT jbyteArray JNICALL
+JNI_FN(nativeSlhDsaSha2128fSign)(
+    JNIEnv *env, jclass cls,
+    jbyteArray jmessage, jbyteArray jsecretKey
+) {
+    (void)cls;
+    return jni_sig_sign(env, OQS_SIG_alg_slh_dsa_pure_sha2_128f, "SLH-DSA-SHA2-128f", jmessage, jsecretKey);
+}
+
+JNIEXPORT jboolean JNICALL
+JNI_FN(nativeSlhDsaSha2128fVerify)(
+    JNIEnv *env, jclass cls,
+    jbyteArray jmessage, jbyteArray jsignature, jbyteArray jpublicKey
+) {
+    (void)cls;
+    return jni_sig_verify(env, OQS_SIG_alg_slh_dsa_pure_sha2_128f, "SLH-DSA-SHA2-128f", jmessage, jsignature, jpublicKey);
+}
+
+JNIEXPORT jobjectArray JNICALL
+JNI_FN(nativeSlhDsaSha2128fKeygen)(JNIEnv *env, jclass cls) {
+    (void)cls;
+    return jni_sig_keygen(env, OQS_SIG_alg_slh_dsa_pure_sha2_128f, "SLH-DSA-SHA2-128f");
+}
+
+/* ── ML-KEM-768 (FIPS 203 Category 3 — Legacy Backward Compatibility) ───── */
+
+JNIEXPORT jobjectArray JNICALL
+JNI_FN(nativeMlKem768Encaps)(JNIEnv *env, jclass cls, jbyteArray jpublicKey) {
+    (void)cls;
+    return jni_kem_encaps(env, OQS_KEM_alg_ml_kem_768, "ML-KEM-768", jpublicKey);
+}
+
+JNIEXPORT jbyteArray JNICALL
+JNI_FN(nativeMlKem768Decaps)(
+    JNIEnv *env, jclass cls,
+    jbyteArray jciphertext, jbyteArray jsecretKey
+) {
+    (void)cls;
+    return jni_kem_decaps(env, OQS_KEM_alg_ml_kem_768, "ML-KEM-768", jciphertext, jsecretKey);
+}
+
+JNIEXPORT jobjectArray JNICALL
+JNI_FN(nativeMlKem768Keygen)(JNIEnv *env, jclass cls) {
+    (void)cls;
+    return jni_kem_keygen(env, OQS_KEM_alg_ml_kem_768, "ML-KEM-768");
+}
+
+/* ── ML-KEM-1024 (FIPS 203 Category 5 — Default KEM) ────────────────────── */
+
+JNIEXPORT jobjectArray JNICALL
+JNI_FN(nativeMlKem1024Encaps)(JNIEnv *env, jclass cls, jbyteArray jpublicKey) {
+    (void)cls;
+    return jni_kem_encaps(env, OQS_KEM_alg_ml_kem_1024, "ML-KEM-1024", jpublicKey);
+}
+
+JNIEXPORT jbyteArray JNICALL
+JNI_FN(nativeMlKem1024Decaps)(
+    JNIEnv *env, jclass cls,
+    jbyteArray jciphertext, jbyteArray jsecretKey
+) {
+    (void)cls;
+    return jni_kem_decaps(env, OQS_KEM_alg_ml_kem_1024, "ML-KEM-1024", jciphertext, jsecretKey);
+}
+
+JNIEXPORT jobjectArray JNICALL
+JNI_FN(nativeMlKem1024Keygen)(JNIEnv *env, jclass cls) {
+    (void)cls;
+    return jni_kem_keygen(env, OQS_KEM_alg_ml_kem_1024, "ML-KEM-1024");
 }

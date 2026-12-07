@@ -1,19 +1,34 @@
 /*
- * Security regression test suite for:
+ * Security regression & crypto-agility test suite for:
  *   - Ciba_Flutter_App/android/app/src/main/cpp/oqs_jni.c
  *   - Ciba_Flutter_App/ios/Runner/OqsBridge.c
  *
- * Verifies all 5 security disclosure fixes:
- *   1. Exact JNI input length validation before GetByteArrayElements / liboqs.
- *   2. JNI NULL and ExceptionCheck guards on every JNI call (no calls with pending exception).
- *   3. Checked native malloc/calloc output buffers and OQS_*_new results.
- *   4. Exact ciphertext_len and secret_key_len validation in oqs_ml_kem768_decaps.
- *   5. Exact public_key_len and signature_len bounds validation in oqs_ml_dsa65_verify.
+ * Covers all 5 supported algorithms across Android JNI and iOS C bridges:
+ *   - ML-DSA-65 (FIPS 204 Category 3 — legacy compat)
+ *   - ML-DSA-87 (FIPS 204 Category 5 — default routine signature)
+ *   - SLH-DSA-SHA2-128f (FIPS 205 — stateless hash-based step-up signature)
+ *   - ML-KEM-768 (FIPS 203 Category 3 — legacy compat)
+ *   - ML-KEM-1024 (FIPS 203 Category 5 — default KEM)
  *
- * Build and run (from repository root):
+ * Verifies all mandatory C/JNI security invariants:
+ *   1. Exact input length validation (short, 0, exact-1, exact+1, oversized)
+ *      BEFORE GetByteArrayElements / native allocation / liboqs invocation.
+ *   2. Non-NULL pointer & JNI NULL / ExceptionCheck discipline on every call.
+ *   3. Checked malloc()/calloc() and OQS_*_new() with fault injection.
+ *   4. Unified goto cleanup with JNI_ABORT release and OQS_MEM_cleanse() wipe.
+ *   5. Zero leaks of OQS_SIG, OQS_KEM, native heap allocations, or JNI array pins.
+ *
+ * Build and run (OpenJDK):
+ *   gcc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
+ *     -I"${JAVA_HOME}/include" -I"${JAVA_HOME}/include/linux" \
+ *     -I"Ciba_Flutter_App/android/app/src/main/cpp/liboqs/include" \
+ *     -I"Ciba_Flutter_App/ios/Runner" \
+ *     "Ciba_Flutter_App/test/native/test_oqs_bridges.c" \
+ *     -o /tmp/test_oqs_bridges && /tmp/test_oqs_bridges
+ *
+ * Build and run (macOS with Android NDK jni.h):
  *   clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
- *     -I"$(/usr/libexec/java_home)/include" \
- *     -I"$(/usr/libexec/java_home)/include/darwin" \
+ *     -idirafter "${ANDROID_NDK}/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/include" \
  *     -I"Ciba_Flutter_App/android/app/src/main/cpp/liboqs/include" \
  *     -I"Ciba_Flutter_App/ios/Runner" \
  *     "Ciba_Flutter_App/test/native/test_oqs_bridges.c" \
@@ -31,6 +46,13 @@
 
 #include <oqs/oqs.h>
 #include "OqsBridge.h"
+
+/* Support both OpenJDK (struct JNINativeInterface_) and Android NDK (struct JNINativeInterface). */
+#ifdef _JAVASOFT_JNI_H_
+typedef struct JNINativeInterface_ TestJniNativeInterface;
+#else
+typedef struct JNINativeInterface TestJniNativeInterface;
+#endif
 
 /* ── Tracked Allocator for OOM Fault Injection & Leak Detection ─────────── */
 
@@ -70,7 +92,7 @@ static void test_free(void *ptr) {
     }
 }
 
-/* ── Instrumented Mock liboqs ───────────────────────────────────────────── */
+/* ── Instrumented Mock liboqs (Crypto-Agile Multi-Algorithm) ────────────── */
 
 static int g_sig_new_calls = 0;
 static int g_sig_free_calls = 0;
@@ -99,16 +121,33 @@ static bool g_fail_kem_decaps = false;
 
 OQS_SIG *OQS_SIG_new(const char *method_name) {
     assert(method_name != NULL);
-    assert(strcmp(method_name, OQS_SIG_alg_ml_dsa_65) == 0);
     if (g_fail_sig_new) {
         return NULL;
     }
     OQS_SIG *sig = (OQS_SIG *)calloc(1, sizeof(OQS_SIG));
     assert(sig != NULL);
-    sig->method_name = OQS_SIG_alg_ml_dsa_65;
-    sig->length_public_key = OQS_SIG_ml_dsa_65_length_public_key; /* 1952 */
-    sig->length_secret_key = OQS_SIG_ml_dsa_65_length_secret_key; /* 4032 */
-    sig->length_signature = OQS_SIG_ml_dsa_65_length_signature;   /* 3309 */
+
+    if (strcmp(method_name, OQS_SIG_alg_ml_dsa_65) == 0) {
+        sig->method_name = OQS_SIG_alg_ml_dsa_65;
+        sig->length_public_key = OQS_SIG_ml_dsa_65_length_public_key; /* 1952 */
+        sig->length_secret_key = OQS_SIG_ml_dsa_65_length_secret_key; /* 4032 */
+        sig->length_signature = OQS_SIG_ml_dsa_65_length_signature;   /* 3309 */
+    } else if (strcmp(method_name, OQS_SIG_alg_ml_dsa_87) == 0) {
+        sig->method_name = OQS_SIG_alg_ml_dsa_87;
+        sig->length_public_key = OQS_SIG_ml_dsa_87_length_public_key; /* 2592 */
+        sig->length_secret_key = OQS_SIG_ml_dsa_87_length_secret_key; /* 4896 */
+        sig->length_signature = OQS_SIG_ml_dsa_87_length_signature;   /* 4627 */
+    } else if (strcmp(method_name, OQS_SIG_alg_slh_dsa_pure_sha2_128f) == 0) {
+        sig->method_name = OQS_SIG_alg_slh_dsa_pure_sha2_128f;
+        sig->length_public_key = OQS_SIG_slh_dsa_pure_sha2_128f_length_public_key; /* 32 */
+        sig->length_secret_key = OQS_SIG_slh_dsa_pure_sha2_128f_length_secret_key; /* 64 */
+        sig->length_signature = OQS_SIG_slh_dsa_pure_sha2_128f_length_signature;   /* 17088 */
+    } else {
+        fprintf(stderr, "Unexpected OQS_SIG algorithm requested: %s\n", method_name);
+        free(sig);
+        abort();
+    }
+
     g_sig_new_calls++;
     return sig;
 }
@@ -139,7 +178,7 @@ OQS_STATUS OQS_SIG_sign(const OQS_SIG *sig, uint8_t *signature, size_t *signatur
     assert(secret_key != NULL && "NULL secret_key passed to OQS_SIG_sign");
     (void)message_len;
     g_sig_sign_calls++;
-    /* Read last byte of secret_key to let ASan catch any under-sized buffer. */
+    /* Read last byte of secret_key so ASan catches any under-sized buffer. */
     volatile uint8_t probe = secret_key[sig->length_secret_key - 1];
     (void)probe;
     memset(signature, 0xC3, sig->length_signature);
@@ -159,9 +198,11 @@ OQS_STATUS OQS_SIG_verify(const OQS_SIG *sig, const uint8_t *message, size_t mes
     assert(public_key != NULL && "NULL public_key passed to OQS_SIG_verify");
     (void)message_len;
     g_sig_verify_calls++;
-    /* Read last byte of public_key to let ASan catch any under-sized buffer. */
-    volatile uint8_t probe = public_key[sig->length_public_key - 1];
-    (void)probe;
+    /* Read last bytes so ASan catches any under-sized buffer. */
+    volatile uint8_t probe_pk = public_key[sig->length_public_key - 1];
+    volatile uint8_t probe_sig = signature[sig->length_signature - 1];
+    (void)probe_pk;
+    (void)probe_sig;
     if (g_fail_sig_verify || signature_len != sig->length_signature) {
         return OQS_ERROR;
     }
@@ -170,17 +211,30 @@ OQS_STATUS OQS_SIG_verify(const OQS_SIG *sig, const uint8_t *message, size_t mes
 
 OQS_KEM *OQS_KEM_new(const char *method_name) {
     assert(method_name != NULL);
-    assert(strcmp(method_name, OQS_KEM_alg_ml_kem_768) == 0);
     if (g_fail_kem_new) {
         return NULL;
     }
     OQS_KEM *kem = (OQS_KEM *)calloc(1, sizeof(OQS_KEM));
     assert(kem != NULL);
-    kem->method_name = OQS_KEM_alg_ml_kem_768;
-    kem->length_public_key = OQS_KEM_ml_kem_768_length_public_key;       /* 1184 */
-    kem->length_secret_key = OQS_KEM_ml_kem_768_length_secret_key;       /* 2400 */
-    kem->length_ciphertext = OQS_KEM_ml_kem_768_length_ciphertext;       /* 1088 */
-    kem->length_shared_secret = OQS_KEM_ml_kem_768_length_shared_secret; /* 32 */
+
+    if (strcmp(method_name, OQS_KEM_alg_ml_kem_768) == 0) {
+        kem->method_name = OQS_KEM_alg_ml_kem_768;
+        kem->length_public_key = OQS_KEM_ml_kem_768_length_public_key;       /* 1184 */
+        kem->length_secret_key = OQS_KEM_ml_kem_768_length_secret_key;       /* 2400 */
+        kem->length_ciphertext = OQS_KEM_ml_kem_768_length_ciphertext;       /* 1088 */
+        kem->length_shared_secret = OQS_KEM_ml_kem_768_length_shared_secret; /* 32 */
+    } else if (strcmp(method_name, OQS_KEM_alg_ml_kem_1024) == 0) {
+        kem->method_name = OQS_KEM_alg_ml_kem_1024;
+        kem->length_public_key = OQS_KEM_ml_kem_1024_length_public_key;       /* 1568 */
+        kem->length_secret_key = OQS_KEM_ml_kem_1024_length_secret_key;       /* 3168 */
+        kem->length_ciphertext = OQS_KEM_ml_kem_1024_length_ciphertext;       /* 1568 */
+        kem->length_shared_secret = OQS_KEM_ml_kem_1024_length_shared_secret; /* 32 */
+    } else {
+        fprintf(stderr, "Unexpected OQS_KEM algorithm requested: %s\n", method_name);
+        free(kem);
+        abort();
+    }
+
     g_kem_new_calls++;
     return kem;
 }
@@ -478,7 +532,7 @@ static void JNICALL mock_SetObjectArrayElement(JNIEnv *env, jobjectArray array, 
     o->elems[index] = (MockObj *)val;
 }
 
-static struct JNINativeInterface_ g_jni_table;
+static TestJniNativeInterface g_jni_table;
 static JNIEnv g_jni_env_val;
 static JNIEnv *g_env = &g_jni_env_val;
 
@@ -499,7 +553,6 @@ static void init_mock_jni_table(void) {
 }
 
 static void reset_state(void) {
-    /* Free mock JNI objects from previous test */
     MockObj *cur = g_jni.allocated_objs;
     while (cur != NULL) {
         MockObj *next = cur->next;
@@ -544,7 +597,6 @@ static void assert_no_leaks(void) {
     assert(g_sig_new_calls == g_sig_free_calls && "OQS_SIG leak detected");
     assert(g_kem_new_calls == g_kem_free_calls && "OQS_KEM leak detected");
     assert(g_active_allocs == 0 && "Native heap allocation leak detected");
-    /* Every successful GetByteArrayElements must be matched by ReleaseByteArrayElements */
     int successful_gets = g_jni.get_elems_calls;
     if (g_jni.fail_get_elems_on > 0 && g_jni.get_elems_calls >= g_jni.fail_get_elems_on) {
         successful_gets--;
@@ -565,28 +617,132 @@ static void assert_no_leaks(void) {
 #undef calloc
 #undef free
 
+/* ── Function Pointer Descriptors for Parameterized Testing ─────────────── */
+
+typedef jbyteArray (JNICALL *JniSigSignFn)(JNIEnv *, jclass, jbyteArray, jbyteArray);
+typedef jboolean (JNICALL *JniSigVerifyFn)(JNIEnv *, jclass, jbyteArray, jbyteArray, jbyteArray);
+typedef jobjectArray (JNICALL *JniSigKeygenFn)(JNIEnv *, jclass);
+
+typedef jobjectArray (JNICALL *JniKemEncapsFn)(JNIEnv *, jclass, jbyteArray);
+typedef jbyteArray (JNICALL *JniKemDecapsFn)(JNIEnv *, jclass, jbyteArray, jbyteArray);
+typedef jobjectArray (JNICALL *JniKemKeygenFn)(JNIEnv *, jclass);
+
+typedef OqsKeyPair *(*IosKeygenFn)(void);
+typedef OqsBuffer *(*IosSigSignFn)(const uint8_t *, size_t, const uint8_t *, size_t);
+typedef int (*IosSigVerifyFn)(const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t);
+typedef OqsEncapsResult *(*IosKemEncapsFn)(const uint8_t *, size_t);
+typedef OqsBuffer *(*IosKemDecapsFn)(const uint8_t *, size_t, const uint8_t *, size_t);
+
+typedef struct {
+    const char *name;
+    size_t pk_len;
+    size_t sk_len;
+    size_t sig_len;
+    JniSigSignFn jni_sign;
+    JniSigVerifyFn jni_verify;
+    JniSigKeygenFn jni_keygen;
+    IosKeygenFn ios_keygen;
+    IosSigSignFn ios_sign;
+    IosSigVerifyFn ios_verify;
+} SigAlgSpec;
+
+typedef struct {
+    const char *name;
+    size_t pk_len;
+    size_t sk_len;
+    size_t ct_len;
+    size_t ss_len;
+    JniKemEncapsFn jni_encaps;
+    JniKemDecapsFn jni_decaps;
+    JniKemKeygenFn jni_keygen;
+    IosKeygenFn ios_keygen;
+    IosKemEncapsFn ios_encaps;
+    IosKemDecapsFn ios_decaps;
+} KemAlgSpec;
+
+static const SigAlgSpec kSigSpecs[] = {
+    {
+        "ML-DSA-65",
+        OQS_SIG_ml_dsa_65_length_public_key,
+        OQS_SIG_ml_dsa_65_length_secret_key,
+        OQS_SIG_ml_dsa_65_length_signature,
+        JNI_FN(nativeMlDsa65Sign),
+        JNI_FN(nativeMlDsa65Verify),
+        JNI_FN(nativeMlDsa65Keygen),
+        oqs_ml_dsa65_keygen,
+        oqs_ml_dsa65_sign,
+        oqs_ml_dsa65_verify,
+    },
+    {
+        "ML-DSA-87",
+        OQS_SIG_ml_dsa_87_length_public_key,
+        OQS_SIG_ml_dsa_87_length_secret_key,
+        OQS_SIG_ml_dsa_87_length_signature,
+        JNI_FN(nativeMlDsa87Sign),
+        JNI_FN(nativeMlDsa87Verify),
+        JNI_FN(nativeMlDsa87Keygen),
+        oqs_ml_dsa87_keygen,
+        oqs_ml_dsa87_sign,
+        oqs_ml_dsa87_verify,
+    },
+    {
+        "SLH-DSA-SHA2-128f",
+        OQS_SIG_slh_dsa_pure_sha2_128f_length_public_key,
+        OQS_SIG_slh_dsa_pure_sha2_128f_length_secret_key,
+        OQS_SIG_slh_dsa_pure_sha2_128f_length_signature,
+        JNI_FN(nativeSlhDsaSha2128fSign),
+        JNI_FN(nativeSlhDsaSha2128fVerify),
+        JNI_FN(nativeSlhDsaSha2128fKeygen),
+        oqs_slh_dsa_sha2_128f_keygen,
+        oqs_slh_dsa_sha2_128f_sign,
+        oqs_slh_dsa_sha2_128f_verify,
+    },
+};
+
+static const KemAlgSpec kKemSpecs[] = {
+    {
+        "ML-KEM-768",
+        OQS_KEM_ml_kem_768_length_public_key,
+        OQS_KEM_ml_kem_768_length_secret_key,
+        OQS_KEM_ml_kem_768_length_ciphertext,
+        OQS_KEM_ml_kem_768_length_shared_secret,
+        JNI_FN(nativeMlKem768Encaps),
+        JNI_FN(nativeMlKem768Decaps),
+        JNI_FN(nativeMlKem768Keygen),
+        oqs_ml_kem768_keygen,
+        oqs_ml_kem768_encaps,
+        oqs_ml_kem768_decaps,
+    },
+    {
+        "ML-KEM-1024",
+        OQS_KEM_ml_kem_1024_length_public_key,
+        OQS_KEM_ml_kem_1024_length_secret_key,
+        OQS_KEM_ml_kem_1024_length_ciphertext,
+        OQS_KEM_ml_kem_1024_length_shared_secret,
+        JNI_FN(nativeMlKem1024Encaps),
+        JNI_FN(nativeMlKem1024Decaps),
+        JNI_FN(nativeMlKem1024Keygen),
+        oqs_ml_kem1024_keygen,
+        oqs_ml_kem1024_encaps,
+        oqs_ml_kem1024_decaps,
+    },
+};
+
 /* ── Test Counter ───────────────────────────────────────────────────────── */
 
 static int g_tests_passed = 0;
-#define RUN_TEST(fn) do { \
-    reset_state(); \
-    fn(); \
-    assert_no_leaks(); \
-    g_tests_passed++; \
-    printf("  [PASS] %s\n", #fn); \
-} while (0)
 
-/* ── 1. Android JNI: ML-DSA-65 Sign Tests ───────────────────────────────── */
+/* ── 1. Android JNI Signature Tests (ML-DSA-65, ML-DSA-87, SLH-DSA-128f) ── */
 
-static void test_jni_mldsa_sign_length_bounds(void) {
-    const jsize exact = OQS_SIG_ml_dsa_65_length_secret_key;
+static void run_jni_sig_sign_suite(const SigAlgSpec *spec) {
+    const jsize exact = (jsize)spec->sk_len;
     const jsize bad_lengths[] = {0, 1, exact - 1, exact + 1, exact + 1024};
 
     for (size_t i = 0; i < sizeof(bad_lengths) / sizeof(bad_lengths[0]); i++) {
         reset_state();
         jbyteArray msg = mock_make_byte_array(32, 0x11);
         jbyteArray sk = mock_make_byte_array(bad_lengths[i], 0x22);
-        jbyteArray sig = JNI_FN(nativeMlDsa65Sign)(g_env, NULL, msg, sk);
+        jbyteArray sig = spec->jni_sign(g_env, NULL, msg, sk);
 
         assert(sig == NULL);
         assert(g_jni.exception_pending);
@@ -596,104 +752,97 @@ static void test_jni_mldsa_sign_length_bounds(void) {
         assert_no_leaks();
     }
 
-    /* Exact length succeeds (including 0-length message) */
+    /* Exact length succeeds (non-empty and empty message) */
     reset_state();
-    jbyteArray msg = mock_make_byte_array(64, 0x11);
-    jbyteArray sk = mock_make_byte_array(exact, 0x22);
-    jbyteArray sig = JNI_FN(nativeMlDsa65Sign)(g_env, NULL, msg, sk);
-    assert(sig != NULL);
-    assert(!g_jni.exception_pending);
-    assert(((MockObj *)sig)->len == OQS_SIG_ml_dsa_65_length_signature);
-    assert(g_sig_sign_calls == 1);
-    assert(g_cleanse_calls >= 1);
+    jbyteArray sig = spec->jni_sign(g_env, NULL, mock_make_byte_array(64, 0x11), mock_make_byte_array(exact, 0x22));
+    assert(sig != NULL && !g_jni.exception_pending);
+    assert(((MockObj *)sig)->len == (jsize)spec->sig_len);
+    assert(g_sig_sign_calls == 1 && g_cleanse_calls >= 1);
     assert_no_leaks();
 
     reset_state();
-    jbyteArray empty_msg = mock_make_byte_array(0, 0x00);
-    sk = mock_make_byte_array(exact, 0x22);
-    sig = JNI_FN(nativeMlDsa65Sign)(g_env, NULL, empty_msg, sk);
-    assert(sig != NULL);
-    assert(!g_jni.exception_pending);
-    assert(g_sig_sign_calls == 1);
+    sig = spec->jni_sign(g_env, NULL, mock_make_byte_array(0, 0x00), mock_make_byte_array(exact, 0x22));
+    assert(sig != NULL && !g_jni.exception_pending && g_sig_sign_calls == 1);
     assert_no_leaks();
 
-    /* NULL arguments rejected */
+    /* NULL arguments & NULL env rejected */
     reset_state();
-    assert(JNI_FN(nativeMlDsa65Sign)(g_env, NULL, NULL, mock_make_byte_array(exact, 0)) == NULL);
+    assert(spec->jni_sign(NULL, NULL, mock_make_byte_array(16, 0), mock_make_byte_array(exact, 0)) == NULL);
+    assert(g_sig_sign_calls == 0);
+    assert_no_leaks();
+
+    reset_state();
+    assert(spec->jni_sign(g_env, NULL, NULL, mock_make_byte_array(exact, 0)) == NULL);
     assert(g_jni.exception_pending && strcmp(g_jni.exception_class, "java/lang/IllegalArgumentException") == 0);
     assert(g_sig_sign_calls == 0);
     assert_no_leaks();
 
     reset_state();
-    assert(JNI_FN(nativeMlDsa65Sign)(g_env, NULL, mock_make_byte_array(16, 0), NULL) == NULL);
+    assert(spec->jni_sign(g_env, NULL, mock_make_byte_array(16, 0), NULL) == NULL);
     assert(g_jni.exception_pending && strcmp(g_jni.exception_class, "java/lang/IllegalArgumentException") == 0);
     assert(g_sig_sign_calls == 0);
-}
+    assert_no_leaks();
 
-static void test_jni_mldsa_sign_fault_injection(void) {
-    const jsize exact = OQS_SIG_ml_dsa_65_length_secret_key;
-
-    /* OQS_SIG_new failure */
+    /* Fault injection: OQS_SIG_new, GetArrayLength #1/#2, GetByteArrayElements #1/#2, malloc, OQS_SIG_sign, NewByteArray, SetByteArrayRegion */
     reset_state();
     g_fail_sig_new = true;
-    assert(JNI_FN(nativeMlDsa65Sign)(g_env, NULL, mock_make_byte_array(16, 1), mock_make_byte_array(exact, 2)) == NULL);
+    assert(spec->jni_sign(g_env, NULL, mock_make_byte_array(16, 1), mock_make_byte_array(exact, 2)) == NULL);
     assert(g_jni.exception_pending && strcmp(g_jni.exception_class, "java/lang/RuntimeException") == 0);
     assert(g_sig_sign_calls == 0);
     assert_no_leaks();
 
-    /* GetByteArrayElements failure on msg (#1) and sk (#2) */
     for (int k = 1; k <= 2; k++) {
         reset_state();
+        g_jni.fail_get_len_on = k;
+        assert(spec->jni_sign(g_env, NULL, mock_make_byte_array(16, 1), mock_make_byte_array(exact, 2)) == NULL);
+        assert(g_jni.exception_pending && g_sig_sign_calls == 0);
+        assert_no_leaks();
+
+        reset_state();
         g_jni.fail_get_elems_on = k;
-        assert(JNI_FN(nativeMlDsa65Sign)(g_env, NULL, mock_make_byte_array(16, 1), mock_make_byte_array(exact, 2)) == NULL);
-        assert(g_jni.exception_pending);
-        assert(g_sig_sign_calls == 0);
+        assert(spec->jni_sign(g_env, NULL, mock_make_byte_array(16, 1), mock_make_byte_array(exact, 2)) == NULL);
+        assert(g_jni.exception_pending && g_sig_sign_calls == 0);
         assert_no_leaks();
     }
 
-    /* Native malloc OOM failure */
     reset_state();
     g_fail_alloc_on = 1;
-    assert(JNI_FN(nativeMlDsa65Sign)(g_env, NULL, mock_make_byte_array(16, 1), mock_make_byte_array(exact, 2)) == NULL);
+    assert(spec->jni_sign(g_env, NULL, mock_make_byte_array(16, 1), mock_make_byte_array(exact, 2)) == NULL);
     assert(g_jni.exception_pending && strcmp(g_jni.exception_class, "java/lang/OutOfMemoryError") == 0);
     assert(g_sig_sign_calls == 0);
     assert_no_leaks();
 
-    /* OQS_SIG_sign failure */
     reset_state();
     g_fail_sig_sign = true;
-    assert(JNI_FN(nativeMlDsa65Sign)(g_env, NULL, mock_make_byte_array(16, 1), mock_make_byte_array(exact, 2)) == NULL);
+    assert(spec->jni_sign(g_env, NULL, mock_make_byte_array(16, 1), mock_make_byte_array(exact, 2)) == NULL);
     assert(g_jni.exception_pending && strcmp(g_jni.exception_class, "java/lang/RuntimeException") == 0);
     assert(g_cleanse_calls >= 1);
     assert_no_leaks();
 
-    /* NewByteArray failure */
     reset_state();
     g_jni.fail_new_byte_array_on = 1;
-    assert(JNI_FN(nativeMlDsa65Sign)(g_env, NULL, mock_make_byte_array(16, 1), mock_make_byte_array(exact, 2)) == NULL);
-    assert(g_jni.exception_pending);
-    assert(g_jni.set_byte_region_calls == 0);
-    assert(g_cleanse_calls >= 1);
+    assert(spec->jni_sign(g_env, NULL, mock_make_byte_array(16, 1), mock_make_byte_array(exact, 2)) == NULL);
+    assert(g_jni.exception_pending && g_jni.set_byte_region_calls == 0 && g_cleanse_calls >= 1);
     assert_no_leaks();
 
-    /* SetByteArrayRegion failure */
     reset_state();
     g_jni.fail_set_byte_region_on = 1;
-    assert(JNI_FN(nativeMlDsa65Sign)(g_env, NULL, mock_make_byte_array(16, 1), mock_make_byte_array(exact, 2)) == NULL);
-    assert(g_jni.exception_pending);
-    assert(g_cleanse_calls >= 1);
+    assert(spec->jni_sign(g_env, NULL, mock_make_byte_array(16, 1), mock_make_byte_array(exact, 2)) == NULL);
+    assert(g_jni.exception_pending && g_cleanse_calls >= 1);
+    assert_no_leaks();
+
+    g_tests_passed++;
+    printf("  [PASS] jni_sig_sign[%s]\n", spec->name);
 }
 
-/* ── 2. Android JNI: ML-DSA-65 Verify Tests ─────────────────────────────── */
-
-static void test_jni_mldsa_verify_length_bounds(void) {
-    const jsize exact_pk = OQS_SIG_ml_dsa_65_length_public_key;
-    const jsize exact_sig = OQS_SIG_ml_dsa_65_length_signature;
+static void run_jni_sig_verify_suite(const SigAlgSpec *spec) {
+    const jsize exact_pk = (jsize)spec->pk_len;
+    const jsize exact_sig = (jsize)spec->sig_len;
     const jsize bad_pk_lens[] = {0, 1, exact_pk - 1, exact_pk + 1, exact_pk + 512};
 
     for (size_t i = 0; i < sizeof(bad_pk_lens) / sizeof(bad_pk_lens[0]); i++) {
         reset_state();
-        jboolean ok = JNI_FN(nativeMlDsa65Verify)(
+        jboolean ok = spec->jni_verify(
             g_env, NULL,
             mock_make_byte_array(32, 1),
             mock_make_byte_array(exact_sig, 2),
@@ -701,16 +850,15 @@ static void test_jni_mldsa_verify_length_bounds(void) {
         );
         assert(ok == JNI_FALSE);
         assert(g_jni.exception_pending && strcmp(g_jni.exception_class, "java/lang/IllegalArgumentException") == 0);
-        assert(g_jni.get_elems_calls == 0);
-        assert(g_sig_verify_calls == 0);
+        assert(g_jni.get_elems_calls == 0 && g_sig_verify_calls == 0);
         assert_no_leaks();
     }
 
-    /* Signature bounds: 0 and oversized rejected before liboqs */
-    const jsize bad_sig_lens[] = {0, exact_sig + 1, exact_sig + 100};
+    /* Short (0, 1, exact-1) and oversized (exact+1, exact+100) signatures rejected before liboqs */
+    const jsize bad_sig_lens[] = {0, 1, exact_sig - 1, exact_sig + 1, exact_sig + 100};
     for (size_t i = 0; i < sizeof(bad_sig_lens) / sizeof(bad_sig_lens[0]); i++) {
         reset_state();
-        jboolean ok = JNI_FN(nativeMlDsa65Verify)(
+        jboolean ok = spec->jni_verify(
             g_env, NULL,
             mock_make_byte_array(32, 1),
             mock_make_byte_array(bad_sig_lens[i], 2),
@@ -718,523 +866,652 @@ static void test_jni_mldsa_verify_length_bounds(void) {
         );
         assert(ok == JNI_FALSE);
         assert(g_jni.exception_pending && strcmp(g_jni.exception_class, "java/lang/IllegalArgumentException") == 0);
-        assert(g_jni.get_elems_calls == 0);
-        assert(g_sig_verify_calls == 0);
+        assert(g_jni.get_elems_calls == 0 && g_sig_verify_calls == 0);
         assert_no_leaks();
     }
 
+    /* NULL env & NULL args rejected */
+    reset_state();
+    assert(spec->jni_verify(NULL, NULL, mock_make_byte_array(32, 1), mock_make_byte_array(exact_sig, 2), mock_make_byte_array(exact_pk, 3)) == JNI_FALSE);
+    assert(g_sig_verify_calls == 0);
+    assert_no_leaks();
+
+    reset_state();
+    assert(spec->jni_verify(g_env, NULL, NULL, mock_make_byte_array(exact_sig, 2), mock_make_byte_array(exact_pk, 3)) == JNI_FALSE);
+    assert(g_jni.exception_pending && strcmp(g_jni.exception_class, "java/lang/IllegalArgumentException") == 0);
+    assert_no_leaks();
+
+    reset_state();
+    assert(spec->jni_verify(g_env, NULL, mock_make_byte_array(32, 1), NULL, mock_make_byte_array(exact_pk, 3)) == JNI_FALSE);
+    assert(g_jni.exception_pending && strcmp(g_jni.exception_class, "java/lang/IllegalArgumentException") == 0);
+    assert_no_leaks();
+
+    reset_state();
+    assert(spec->jni_verify(g_env, NULL, mock_make_byte_array(32, 1), mock_make_byte_array(exact_sig, 2), NULL) == JNI_FALSE);
+    assert(g_jni.exception_pending && strcmp(g_jni.exception_class, "java/lang/IllegalArgumentException") == 0);
+    assert_no_leaks();
+
     /* Exact pk + exact sig succeeds */
     reset_state();
-    jboolean ok = JNI_FN(nativeMlDsa65Verify)(
+    jboolean ok = spec->jni_verify(
         g_env, NULL,
         mock_make_byte_array(32, 1),
         mock_make_byte_array(exact_sig, 2),
         mock_make_byte_array(exact_pk, 3)
     );
-    assert(ok == JNI_TRUE);
-    assert(!g_jni.exception_pending);
-    assert(g_sig_verify_calls == 1);
+    assert(ok == JNI_TRUE && !g_jni.exception_pending && g_sig_verify_calls == 1);
     assert_no_leaks();
 
-    /* GetByteArrayElements fault injection on #1, #2, #3 */
+    /* Fault injection: OQS_SIG_new, GetArrayLength #1..#3, GetByteArrayElements #1..#3 */
+    reset_state();
+    g_fail_sig_new = true;
+    assert(spec->jni_verify(g_env, NULL, mock_make_byte_array(32, 1), mock_make_byte_array(exact_sig, 2), mock_make_byte_array(exact_pk, 3)) == JNI_FALSE);
+    assert(g_jni.exception_pending && g_sig_verify_calls == 0);
+    assert_no_leaks();
+
     for (int k = 1; k <= 3; k++) {
         reset_state();
+        g_jni.fail_get_len_on = k;
+        assert(spec->jni_verify(g_env, NULL, mock_make_byte_array(32, 1), mock_make_byte_array(exact_sig, 2), mock_make_byte_array(exact_pk, 3)) == JNI_FALSE);
+        assert(g_jni.exception_pending && g_sig_verify_calls == 0);
+        assert_no_leaks();
+
+        reset_state();
         g_jni.fail_get_elems_on = k;
-        ok = JNI_FN(nativeMlDsa65Verify)(
-            g_env, NULL,
-            mock_make_byte_array(32, 1),
-            mock_make_byte_array(exact_sig, 2),
-            mock_make_byte_array(exact_pk, 3)
-        );
-        assert(ok == JNI_FALSE);
-        assert(g_jni.exception_pending);
-        assert(g_sig_verify_calls == 0);
+        assert(spec->jni_verify(g_env, NULL, mock_make_byte_array(32, 1), mock_make_byte_array(exact_sig, 2), mock_make_byte_array(exact_pk, 3)) == JNI_FALSE);
+        assert(g_jni.exception_pending && g_sig_verify_calls == 0);
         assert_no_leaks();
     }
+
+    g_tests_passed++;
+    printf("  [PASS] jni_sig_verify[%s]\n", spec->name);
 }
 
-/* ── 3. Android JNI: ML-DSA-65 Keygen Tests ─────────────────────────────── */
-
-static void test_jni_mldsa_keygen_and_faults(void) {
+static void run_jni_sig_keygen_suite(const SigAlgSpec *spec) {
     /* Happy path */
     reset_state();
-    jobjectArray res = JNI_FN(nativeMlDsa65Keygen)(g_env, NULL);
-    assert(res != NULL);
-    assert(!g_jni.exception_pending);
+    jobjectArray res = spec->jni_keygen(g_env, NULL);
+    assert(res != NULL && !g_jni.exception_pending);
     MockObj *arr = (MockObj *)res;
     assert(arr->len == 2);
-    assert(arr->elems[0]->len == OQS_SIG_ml_dsa_65_length_public_key);
-    assert(arr->elems[1]->len == OQS_SIG_ml_dsa_65_length_secret_key);
+    assert(arr->elems[0]->len == (jsize)spec->pk_len);
+    assert(arr->elems[1]->len == (jsize)spec->sk_len);
     assert(g_cleanse_calls >= 1);
+    assert_no_leaks();
+
+    /* NULL env */
+    reset_state();
+    assert(spec->jni_keygen(NULL, NULL) == NULL);
+    assert_no_leaks();
+
+    /* OQS_SIG_new failure */
+    reset_state();
+    g_fail_sig_new = true;
+    assert(spec->jni_keygen(g_env, NULL) == NULL);
+    assert(g_jni.exception_pending && g_sig_keypair_calls == 0);
     assert_no_leaks();
 
     /* malloc OOM on pk (#1) and sk (#2) */
     for (int k = 1; k <= 2; k++) {
         reset_state();
         g_fail_alloc_on = k;
-        assert(JNI_FN(nativeMlDsa65Keygen)(g_env, NULL) == NULL);
+        assert(spec->jni_keygen(g_env, NULL) == NULL);
         assert(g_jni.exception_pending && strcmp(g_jni.exception_class, "java/lang/OutOfMemoryError") == 0);
         assert(g_sig_keypair_calls == 0);
         assert_no_leaks();
     }
 
+    /* OQS_SIG_keypair failure cleanses sk */
+    reset_state();
+    g_fail_sig_keypair = true;
+    assert(spec->jni_keygen(g_env, NULL) == NULL);
+    assert(g_jni.exception_pending && g_cleanse_calls >= 1);
+    assert_no_leaks();
+
     /* JNI faults across FindClass, NewObjectArray, NewByteArray #1/#2, SetByteArrayRegion #1/#2, SetObjectArrayElement #1/#2 */
     reset_state();
     g_jni.fail_find_class_on = 1;
-    assert(JNI_FN(nativeMlDsa65Keygen)(g_env, NULL) == NULL);
+    assert(spec->jni_keygen(g_env, NULL) == NULL);
     assert(g_jni.exception_pending && g_jni.new_obj_array_calls == 0 && g_cleanse_calls >= 1);
     assert_no_leaks();
 
     reset_state();
     g_jni.fail_new_obj_array_on = 1;
-    assert(JNI_FN(nativeMlDsa65Keygen)(g_env, NULL) == NULL);
+    assert(spec->jni_keygen(g_env, NULL) == NULL);
     assert(g_jni.exception_pending && g_jni.new_byte_array_calls == 0 && g_cleanse_calls >= 1);
     assert_no_leaks();
 
     for (int k = 1; k <= 2; k++) {
         reset_state();
         g_jni.fail_new_byte_array_on = k;
-        assert(JNI_FN(nativeMlDsa65Keygen)(g_env, NULL) == NULL);
+        assert(spec->jni_keygen(g_env, NULL) == NULL);
         assert(g_jni.exception_pending && g_cleanse_calls >= 1);
         assert_no_leaks();
 
         reset_state();
         g_jni.fail_set_byte_region_on = k;
-        assert(JNI_FN(nativeMlDsa65Keygen)(g_env, NULL) == NULL);
+        assert(spec->jni_keygen(g_env, NULL) == NULL);
         assert(g_jni.exception_pending && g_cleanse_calls >= 1);
         assert_no_leaks();
 
         reset_state();
         g_jni.fail_set_obj_elem_on = k;
-        assert(JNI_FN(nativeMlDsa65Keygen)(g_env, NULL) == NULL);
+        assert(spec->jni_keygen(g_env, NULL) == NULL);
         assert(g_jni.exception_pending && g_cleanse_calls >= 1);
         assert_no_leaks();
     }
+
+    g_tests_passed++;
+    printf("  [PASS] jni_sig_keygen[%s]\n", spec->name);
 }
 
-/* ── 4. Android JNI: ML-KEM-768 Encaps Tests ────────────────────────────── */
+/* ── 2. Android JNI KEM Tests (ML-KEM-768, ML-KEM-1024) ─────────────────── */
 
-static void test_jni_mlkem_encaps_length_bounds_and_faults(void) {
-    const jsize exact_pk = OQS_KEM_ml_kem_768_length_public_key;
+static void run_jni_kem_encaps_suite(const KemAlgSpec *spec) {
+    const jsize exact_pk = (jsize)spec->pk_len;
     const jsize bad_lens[] = {0, 1, exact_pk - 1, exact_pk + 1, exact_pk + 512};
 
     for (size_t i = 0; i < sizeof(bad_lens) / sizeof(bad_lens[0]); i++) {
         reset_state();
-        jobjectArray res = JNI_FN(nativeMlKem768Encaps)(g_env, NULL, mock_make_byte_array(bad_lens[i], 0x33));
+        jobjectArray res = spec->jni_encaps(g_env, NULL, mock_make_byte_array(bad_lens[i], 0x33));
         assert(res == NULL);
         assert(g_jni.exception_pending && strcmp(g_jni.exception_class, "java/lang/IllegalArgumentException") == 0);
-        assert(g_jni.get_elems_calls == 0);
-        assert(g_kem_encaps_calls == 0);
+        assert(g_jni.get_elems_calls == 0 && g_kem_encaps_calls == 0);
         assert_no_leaks();
     }
 
-    /* Exact public key succeeds */
+    /* NULL env / NULL pk */
     reset_state();
-    jobjectArray res = JNI_FN(nativeMlKem768Encaps)(g_env, NULL, mock_make_byte_array(exact_pk, 0x33));
-    assert(res != NULL);
-    assert(!g_jni.exception_pending);
-    MockObj *arr = (MockObj *)res;
-    assert(arr->len == 2);
-    assert(arr->elems[0]->len == OQS_KEM_ml_kem_768_length_ciphertext);
-    assert(arr->elems[1]->len == OQS_KEM_ml_kem_768_length_shared_secret);
-    assert(g_kem_encaps_calls == 1);
-    assert(g_cleanse_calls >= 1);
+    assert(spec->jni_encaps(NULL, NULL, mock_make_byte_array(exact_pk, 0x33)) == NULL);
     assert_no_leaks();
 
-    /* OOM on ct (#1) and ss (#2) */
+    reset_state();
+    assert(spec->jni_encaps(g_env, NULL, NULL) == NULL);
+    assert(g_jni.exception_pending && strcmp(g_jni.exception_class, "java/lang/IllegalArgumentException") == 0);
+    assert_no_leaks();
+
+    /* Exact public key succeeds */
+    reset_state();
+    jobjectArray res = spec->jni_encaps(g_env, NULL, mock_make_byte_array(exact_pk, 0x33));
+    assert(res != NULL && !g_jni.exception_pending);
+    MockObj *arr = (MockObj *)res;
+    assert(arr->len == 2);
+    assert(arr->elems[0]->len == (jsize)spec->ct_len);
+    assert(arr->elems[1]->len == (jsize)spec->ss_len);
+    assert(g_kem_encaps_calls == 1 && g_cleanse_calls >= 1);
+    assert_no_leaks();
+
+    /* OQS_KEM_new & OOM on ct (#1) and ss (#2) & OQS_KEM_encaps failure */
+    reset_state();
+    g_fail_kem_new = true;
+    assert(spec->jni_encaps(g_env, NULL, mock_make_byte_array(exact_pk, 0x33)) == NULL);
+    assert(g_jni.exception_pending && g_kem_encaps_calls == 0);
+    assert_no_leaks();
+
     for (int k = 1; k <= 2; k++) {
         reset_state();
         g_fail_alloc_on = k;
-        assert(JNI_FN(nativeMlKem768Encaps)(g_env, NULL, mock_make_byte_array(exact_pk, 0x33)) == NULL);
+        assert(spec->jni_encaps(g_env, NULL, mock_make_byte_array(exact_pk, 0x33)) == NULL);
         assert(g_jni.exception_pending && strcmp(g_jni.exception_class, "java/lang/OutOfMemoryError") == 0);
         assert(g_kem_encaps_calls == 0);
         assert_no_leaks();
     }
 
+    reset_state();
+    g_fail_kem_encaps = true;
+    assert(spec->jni_encaps(g_env, NULL, mock_make_byte_array(exact_pk, 0x33)) == NULL);
+    assert(g_jni.exception_pending && g_cleanse_calls >= 1);
+    assert_no_leaks();
+
     /* JNI faults */
     reset_state();
     g_jni.fail_get_elems_on = 1;
-    assert(JNI_FN(nativeMlKem768Encaps)(g_env, NULL, mock_make_byte_array(exact_pk, 0x33)) == NULL);
+    assert(spec->jni_encaps(g_env, NULL, mock_make_byte_array(exact_pk, 0x33)) == NULL);
     assert(g_jni.exception_pending && g_kem_encaps_calls == 0);
     assert_no_leaks();
 
     reset_state();
     g_jni.fail_find_class_on = 1;
-    assert(JNI_FN(nativeMlKem768Encaps)(g_env, NULL, mock_make_byte_array(exact_pk, 0x33)) == NULL);
+    assert(spec->jni_encaps(g_env, NULL, mock_make_byte_array(exact_pk, 0x33)) == NULL);
     assert(g_jni.exception_pending && g_cleanse_calls >= 1);
     assert_no_leaks();
 
     reset_state();
     g_jni.fail_set_obj_elem_on = 2;
-    assert(JNI_FN(nativeMlKem768Encaps)(g_env, NULL, mock_make_byte_array(exact_pk, 0x33)) == NULL);
+    assert(spec->jni_encaps(g_env, NULL, mock_make_byte_array(exact_pk, 0x33)) == NULL);
     assert(g_jni.exception_pending && g_cleanse_calls >= 1);
+    assert_no_leaks();
+
+    g_tests_passed++;
+    printf("  [PASS] jni_kem_encaps[%s]\n", spec->name);
 }
 
-/* ── 5. Android JNI: ML-KEM-768 Decaps Tests ────────────────────────────── */
+static void run_jni_kem_decaps_suite(const KemAlgSpec *spec) {
+    const jsize exact_ct = (jsize)spec->ct_len;
+    const jsize exact_sk = (jsize)spec->sk_len;
 
-static void test_jni_mlkem_decaps_length_bounds_and_faults(void) {
-    const jsize exact_ct = OQS_KEM_ml_kem_768_length_ciphertext;
-    const jsize exact_sk = OQS_KEM_ml_kem_768_length_secret_key;
-
-    /* Bad ciphertext lengths */
     const jsize bad_ct[] = {0, 1, exact_ct - 1, exact_ct + 1, exact_ct + 256};
     for (size_t i = 0; i < sizeof(bad_ct) / sizeof(bad_ct[0]); i++) {
         reset_state();
-        jbyteArray ss = JNI_FN(nativeMlKem768Decaps)(
+        jbyteArray ss = spec->jni_decaps(
             g_env, NULL,
             mock_make_byte_array(bad_ct[i], 0x44),
             mock_make_byte_array(exact_sk, 0x55)
         );
         assert(ss == NULL);
         assert(g_jni.exception_pending && strcmp(g_jni.exception_class, "java/lang/IllegalArgumentException") == 0);
-        assert(g_jni.get_elems_calls == 0);
-        assert(g_kem_decaps_calls == 0);
+        assert(g_jni.get_elems_calls == 0 && g_kem_decaps_calls == 0);
         assert_no_leaks();
     }
 
-    /* Bad secret key lengths */
     const jsize bad_sk[] = {0, 1, exact_sk - 1, exact_sk + 1, exact_sk + 256};
     for (size_t i = 0; i < sizeof(bad_sk) / sizeof(bad_sk[0]); i++) {
         reset_state();
-        jbyteArray ss = JNI_FN(nativeMlKem768Decaps)(
+        jbyteArray ss = spec->jni_decaps(
             g_env, NULL,
             mock_make_byte_array(exact_ct, 0x44),
             mock_make_byte_array(bad_sk[i], 0x55)
         );
         assert(ss == NULL);
         assert(g_jni.exception_pending && strcmp(g_jni.exception_class, "java/lang/IllegalArgumentException") == 0);
-        assert(g_jni.get_elems_calls == 0);
-        assert(g_kem_decaps_calls == 0);
+        assert(g_jni.get_elems_calls == 0 && g_kem_decaps_calls == 0);
         assert_no_leaks();
     }
 
-    /* Exact lengths succeed */
+    /* NULL env / NULL args */
     reset_state();
-    jbyteArray ss = JNI_FN(nativeMlKem768Decaps)(
-        g_env, NULL,
-        mock_make_byte_array(exact_ct, 0x44),
-        mock_make_byte_array(exact_sk, 0x55)
-    );
-    assert(ss != NULL);
-    assert(!g_jni.exception_pending);
-    assert(((MockObj *)ss)->len == OQS_KEM_ml_kem_768_length_shared_secret);
-    assert(g_kem_decaps_calls == 1);
-    assert(g_cleanse_calls >= 1);
+    assert(spec->jni_decaps(NULL, NULL, mock_make_byte_array(exact_ct, 1), mock_make_byte_array(exact_sk, 2)) == NULL);
     assert_no_leaks();
 
-    /* OOM on ss allocation */
+    reset_state();
+    assert(spec->jni_decaps(g_env, NULL, NULL, mock_make_byte_array(exact_sk, 2)) == NULL);
+    assert(g_jni.exception_pending && strcmp(g_jni.exception_class, "java/lang/IllegalArgumentException") == 0);
+    assert_no_leaks();
+
+    reset_state();
+    assert(spec->jni_decaps(g_env, NULL, mock_make_byte_array(exact_ct, 1), NULL) == NULL);
+    assert(g_jni.exception_pending && strcmp(g_jni.exception_class, "java/lang/IllegalArgumentException") == 0);
+    assert_no_leaks();
+
+    /* Exact lengths succeed */
+    reset_state();
+    jbyteArray ss = spec->jni_decaps(g_env, NULL, mock_make_byte_array(exact_ct, 0x44), mock_make_byte_array(exact_sk, 0x55));
+    assert(ss != NULL && !g_jni.exception_pending);
+    assert(((MockObj *)ss)->len == (jsize)spec->ss_len);
+    assert(g_kem_decaps_calls == 1 && g_cleanse_calls >= 1);
+    assert_no_leaks();
+
+    /* OOM, OQS_KEM_new, OQS_KEM_decaps, and JNI faults */
+    reset_state();
+    g_fail_kem_new = true;
+    assert(spec->jni_decaps(g_env, NULL, mock_make_byte_array(exact_ct, 1), mock_make_byte_array(exact_sk, 2)) == NULL);
+    assert(g_jni.exception_pending && g_kem_decaps_calls == 0);
+    assert_no_leaks();
+
     reset_state();
     g_fail_alloc_on = 1;
-    assert(JNI_FN(nativeMlKem768Decaps)(g_env, NULL, mock_make_byte_array(exact_ct, 1), mock_make_byte_array(exact_sk, 2)) == NULL);
+    assert(spec->jni_decaps(g_env, NULL, mock_make_byte_array(exact_ct, 1), mock_make_byte_array(exact_sk, 2)) == NULL);
     assert(g_jni.exception_pending && strcmp(g_jni.exception_class, "java/lang/OutOfMemoryError") == 0);
     assert(g_kem_decaps_calls == 0);
     assert_no_leaks();
 
-    /* JNI faults */
+    reset_state();
+    g_fail_kem_decaps = true;
+    assert(spec->jni_decaps(g_env, NULL, mock_make_byte_array(exact_ct, 1), mock_make_byte_array(exact_sk, 2)) == NULL);
+    assert(g_jni.exception_pending && g_cleanse_calls >= 1);
+    assert_no_leaks();
+
     for (int k = 1; k <= 2; k++) {
         reset_state();
         g_jni.fail_get_elems_on = k;
-        assert(JNI_FN(nativeMlKem768Decaps)(g_env, NULL, mock_make_byte_array(exact_ct, 1), mock_make_byte_array(exact_sk, 2)) == NULL);
+        assert(spec->jni_decaps(g_env, NULL, mock_make_byte_array(exact_ct, 1), mock_make_byte_array(exact_sk, 2)) == NULL);
         assert(g_jni.exception_pending && g_kem_decaps_calls == 0);
         assert_no_leaks();
     }
 
     reset_state();
     g_jni.fail_new_byte_array_on = 1;
-    assert(JNI_FN(nativeMlKem768Decaps)(g_env, NULL, mock_make_byte_array(exact_ct, 1), mock_make_byte_array(exact_sk, 2)) == NULL);
+    assert(spec->jni_decaps(g_env, NULL, mock_make_byte_array(exact_ct, 1), mock_make_byte_array(exact_sk, 2)) == NULL);
     assert(g_jni.exception_pending && g_jni.set_byte_region_calls == 0 && g_cleanse_calls >= 1);
     assert_no_leaks();
 
     reset_state();
     g_jni.fail_set_byte_region_on = 1;
-    assert(JNI_FN(nativeMlKem768Decaps)(g_env, NULL, mock_make_byte_array(exact_ct, 1), mock_make_byte_array(exact_sk, 2)) == NULL);
+    assert(spec->jni_decaps(g_env, NULL, mock_make_byte_array(exact_ct, 1), mock_make_byte_array(exact_sk, 2)) == NULL);
     assert(g_jni.exception_pending && g_cleanse_calls >= 1);
+    assert_no_leaks();
+
+    g_tests_passed++;
+    printf("  [PASS] jni_kem_decaps[%s]\n", spec->name);
 }
 
-/* ── 6. Android JNI: ML-KEM-768 Keygen Tests ────────────────────────────── */
-
-static void test_jni_mlkem_keygen_and_faults(void) {
+static void run_jni_kem_keygen_suite(const KemAlgSpec *spec) {
     reset_state();
-    jobjectArray res = JNI_FN(nativeMlKem768Keygen)(g_env, NULL);
-    assert(res != NULL);
-    assert(!g_jni.exception_pending);
+    jobjectArray res = spec->jni_keygen(g_env, NULL);
+    assert(res != NULL && !g_jni.exception_pending);
     MockObj *arr = (MockObj *)res;
     assert(arr->len == 2);
-    assert(arr->elems[0]->len == OQS_KEM_ml_kem_768_length_public_key);
-    assert(arr->elems[1]->len == OQS_KEM_ml_kem_768_length_secret_key);
+    assert(arr->elems[0]->len == (jsize)spec->pk_len);
+    assert(arr->elems[1]->len == (jsize)spec->sk_len);
     assert(g_cleanse_calls >= 1);
+    assert_no_leaks();
+
+    reset_state();
+    assert(spec->jni_keygen(NULL, NULL) == NULL);
+    assert_no_leaks();
+
+    reset_state();
+    g_fail_kem_new = true;
+    assert(spec->jni_keygen(g_env, NULL) == NULL);
+    assert(g_jni.exception_pending && g_kem_keypair_calls == 0);
     assert_no_leaks();
 
     for (int k = 1; k <= 2; k++) {
         reset_state();
         g_fail_alloc_on = k;
-        assert(JNI_FN(nativeMlKem768Keygen)(g_env, NULL) == NULL);
+        assert(spec->jni_keygen(g_env, NULL) == NULL);
         assert(g_jni.exception_pending && strcmp(g_jni.exception_class, "java/lang/OutOfMemoryError") == 0);
         assert(g_kem_keypair_calls == 0);
         assert_no_leaks();
     }
 
     reset_state();
-    g_jni.fail_set_obj_elem_on = 1;
-    assert(JNI_FN(nativeMlKem768Keygen)(g_env, NULL) == NULL);
+    g_fail_kem_keypair = true;
+    assert(spec->jni_keygen(g_env, NULL) == NULL);
     assert(g_jni.exception_pending && g_cleanse_calls >= 1);
+    assert_no_leaks();
+
+    reset_state();
+    g_jni.fail_set_obj_elem_on = 1;
+    assert(spec->jni_keygen(g_env, NULL) == NULL);
+    assert(g_jni.exception_pending && g_cleanse_calls >= 1);
+    assert_no_leaks();
+
+    g_tests_passed++;
+    printf("  [PASS] jni_kem_keygen[%s]\n", spec->name);
 }
 
-/* ── 7. iOS C Bridge: ML-DSA-65 Sign & Verify Tests ─────────────────────── */
+/* ── 3. iOS C Bridge Signature Tests (ML-DSA-65, ML-DSA-87, SLH-DSA-128f) ─ */
 
-static void test_ios_mldsa_sign_bounds(void) {
-    const size_t exact_sk = OQS_SIG_ml_dsa_65_length_secret_key;
+static void run_ios_sig_suite(const SigAlgSpec *spec) {
+    const size_t exact_pk = spec->pk_len;
+    const size_t exact_sk = spec->sk_len;
+    const size_t exact_sig = spec->sig_len;
     uint8_t msg[32] = {0};
-    uint8_t *buf = (uint8_t *)malloc(exact_sk + 64);
-    assert(buf != NULL);
-    memset(buf, 0x42, exact_sk + 64);
+    uint8_t *pk = (uint8_t *)malloc(exact_pk + 64);
+    uint8_t *sk = (uint8_t *)malloc(exact_sk + 64);
+    uint8_t *sig = (uint8_t *)malloc(exact_sig + 64);
+    assert(pk != NULL && sk != NULL && sig != NULL);
+    memset(pk, 0x11, exact_pk + 64);
+    memset(sk, 0x22, exact_sk + 64);
+    memset(sig, 0x33, exact_sig + 64);
 
-    const size_t bad_lens[] = {0, 1, exact_sk - 1, exact_sk + 1, exact_sk + 64};
-    for (size_t i = 0; i < sizeof(bad_lens) / sizeof(bad_lens[0]); i++) {
+    /* Keygen success + OQS_SIG_new failure + OOM #1..#3 + keypair failure */
+    reset_state();
+    OqsKeyPair *kp = spec->ios_keygen();
+    assert(kp != NULL);
+    assert(kp->public_key_length == exact_pk);
+    assert(kp->secret_key_length == exact_sk);
+    oqs_free_keypair(kp);
+    assert(g_cleanse_calls >= 1);
+    assert_no_leaks();
+
+    reset_state();
+    g_fail_sig_new = true;
+    assert(spec->ios_keygen() == NULL);
+    assert(g_alloc_calls == 0);
+    assert_no_leaks();
+
+    for (int k = 1; k <= 3; k++) {
         reset_state();
-        assert(oqs_ml_dsa65_sign(msg, sizeof(msg), buf, bad_lens[i]) == NULL);
+        g_fail_alloc_on = k;
+        assert(spec->ios_keygen() == NULL);
+        assert(g_sig_keypair_calls == 0);
+        assert_no_leaks();
+    }
+
+    reset_state();
+    g_fail_sig_keypair = true;
+    assert(spec->ios_keygen() == NULL);
+    assert(g_cleanse_calls >= 1 && g_cleanse_bytes >= exact_sk);
+    assert_no_leaks();
+
+    /* Sign: bad secret key lengths rejected BEFORE allocation or liboqs */
+    const size_t bad_sk[] = {0, 1, exact_sk - 1, exact_sk + 1, exact_sk + 64};
+    for (size_t i = 0; i < sizeof(bad_sk) / sizeof(bad_sk[0]); i++) {
+        reset_state();
+        assert(spec->ios_sign(msg, sizeof(msg), sk, bad_sk[i]) == NULL);
+        assert(g_sig_sign_calls == 0 && g_alloc_calls == 0);
+        assert_no_leaks();
+    }
+
+    /* Sign: NULL inputs rejected */
+    reset_state();
+    assert(spec->ios_sign(NULL, sizeof(msg), sk, exact_sk) == NULL);
+    assert(spec->ios_sign(msg, sizeof(msg), NULL, exact_sk) == NULL);
+    assert(g_sig_sign_calls == 0 && g_alloc_calls == 0);
+    assert_no_leaks();
+
+    /* Sign: OOM #1/#2 & OQS_SIG_sign failure cleanses full buffer */
+    for (int k = 1; k <= 2; k++) {
+        reset_state();
+        g_fail_alloc_on = k;
+        assert(spec->ios_sign(msg, sizeof(msg), sk, exact_sk) == NULL);
         assert(g_sig_sign_calls == 0);
         assert_no_leaks();
     }
 
-    /* NULL inputs rejected */
-    reset_state();
-    assert(oqs_ml_dsa65_sign(NULL, sizeof(msg), buf, exact_sk) == NULL);
-    assert(oqs_ml_dsa65_sign(msg, sizeof(msg), NULL, exact_sk) == NULL);
-    assert(g_sig_sign_calls == 0);
-    assert_no_leaks();
-
-    /* Exact length succeeds */
-    reset_state();
-    OqsBuffer *sig = oqs_ml_dsa65_sign(msg, sizeof(msg), buf, exact_sk);
-    assert(sig != NULL);
-    assert(sig->length == OQS_SIG_ml_dsa_65_length_signature);
-    assert(g_sig_sign_calls == 1);
-    oqs_free_buffer(sig);
-    assert(g_cleanse_calls >= 1);
-    assert_no_leaks();
-
-    /* OQS_SIG_sign failure cleanses full allocated signature buffer */
     reset_state();
     g_fail_sig_sign = true;
-    assert(oqs_ml_dsa65_sign(msg, sizeof(msg), buf, exact_sk) == NULL);
-    assert(g_cleanse_calls >= 1);
-    assert(g_cleanse_bytes >= OQS_SIG_ml_dsa_65_length_signature);
+    assert(spec->ios_sign(msg, sizeof(msg), sk, exact_sk) == NULL);
+    assert(g_cleanse_calls >= 1 && g_cleanse_bytes >= exact_sig);
     assert_no_leaks();
 
-    free(buf);
-}
+    /* Sign: exact succeeds */
+    reset_state();
+    OqsBuffer *out = spec->ios_sign(msg, sizeof(msg), sk, exact_sk);
+    assert(out != NULL && out->length == exact_sig && g_sig_sign_calls == 1);
+    oqs_free_buffer(out);
+    assert(g_cleanse_calls >= 1);
+    assert_no_leaks();
 
-static void test_ios_mldsa_verify_bounds(void) {
-    const size_t exact_pk = OQS_SIG_ml_dsa_65_length_public_key;
-    const size_t exact_sig = OQS_SIG_ml_dsa_65_length_signature;
-    uint8_t msg[32] = {0};
-    uint8_t *pk = (uint8_t *)malloc(exact_pk + 64);
-    uint8_t *sig = (uint8_t *)malloc(exact_sig + 64);
-    assert(pk != NULL && sig != NULL);
-    memset(pk, 0x11, exact_pk + 64);
-    memset(sig, 0x22, exact_sig + 64);
-
-    /* Short and oversized public keys MUST be rejected before OQS_SIG_verify */
+    /* Verify: bad public keys & bad signatures (0, 1, exact-1, exact+1, exact+64) rejected before liboqs */
     const size_t bad_pk[] = {0, 1, exact_pk - 1, exact_pk + 1, exact_pk + 64};
     for (size_t i = 0; i < sizeof(bad_pk) / sizeof(bad_pk[0]); i++) {
         reset_state();
-        int valid = oqs_ml_dsa65_verify(msg, sizeof(msg), sig, exact_sig, pk, bad_pk[i]);
-        assert(valid == 0);
+        assert(spec->ios_verify(msg, sizeof(msg), sig, exact_sig, pk, bad_pk[i]) == 0);
         assert(g_sig_verify_calls == 0);
         assert_no_leaks();
     }
 
-    /* Empty (0) and oversized (> length_signature) signatures rejected before OQS_SIG_verify */
-    const size_t bad_sig[] = {0, exact_sig + 1, exact_sig + 64};
+    const size_t bad_sig[] = {0, 1, exact_sig - 1, exact_sig + 1, exact_sig + 64};
     for (size_t i = 0; i < sizeof(bad_sig) / sizeof(bad_sig[0]); i++) {
         reset_state();
-        int valid = oqs_ml_dsa65_verify(msg, sizeof(msg), sig, bad_sig[i], pk, exact_pk);
-        assert(valid == 0);
+        assert(spec->ios_verify(msg, sizeof(msg), sig, bad_sig[i], pk, exact_pk) == 0);
         assert(g_sig_verify_calls == 0);
         assert_no_leaks();
     }
 
-    /* NULL pointers rejected before OQS_SIG_verify */
+    /* Verify: NULL pointers rejected before liboqs */
     reset_state();
-    assert(oqs_ml_dsa65_verify(NULL, sizeof(msg), sig, exact_sig, pk, exact_pk) == 0);
-    assert(oqs_ml_dsa65_verify(msg, sizeof(msg), NULL, exact_sig, pk, exact_pk) == 0);
-    assert(oqs_ml_dsa65_verify(msg, sizeof(msg), sig, exact_sig, NULL, exact_pk) == 0);
+    assert(spec->ios_verify(NULL, sizeof(msg), sig, exact_sig, pk, exact_pk) == 0);
+    assert(spec->ios_verify(msg, sizeof(msg), NULL, exact_sig, pk, exact_pk) == 0);
+    assert(spec->ios_verify(msg, sizeof(msg), sig, exact_sig, NULL, exact_pk) == 0);
     assert(g_sig_verify_calls == 0);
     assert_no_leaks();
 
-    /* Exact public key + exact signature succeeds */
+    /* Verify: OQS_SIG_new failure */
     reset_state();
-    int valid = oqs_ml_dsa65_verify(msg, sizeof(msg), sig, exact_sig, pk, exact_pk);
-    assert(valid == 1);
+    g_fail_sig_new = true;
+    assert(spec->ios_verify(msg, sizeof(msg), sig, exact_sig, pk, exact_pk) == 0);
+    assert(g_sig_verify_calls == 0);
+    assert_no_leaks();
+
+    /* Verify: exact succeeds */
+    reset_state();
+    assert(spec->ios_verify(msg, sizeof(msg), sig, exact_sig, pk, exact_pk) == 1);
     assert(g_sig_verify_calls == 1);
     assert_no_leaks();
 
     free(pk);
+    free(sk);
     free(sig);
+
+    g_tests_passed++;
+    printf("  [PASS] ios_sig_bridge[%s]\n", spec->name);
 }
 
-/* ── 8. iOS C Bridge: ML-KEM-768 Encaps & Decaps Tests ──────────────────── */
+/* ── 4. iOS C Bridge KEM Tests (ML-KEM-768, ML-KEM-1024) ────────────────── */
 
-static void test_ios_mlkem_encaps_bounds(void) {
-    const size_t exact_pk = OQS_KEM_ml_kem_768_length_public_key;
+static void run_ios_kem_suite(const KemAlgSpec *spec) {
+    const size_t exact_pk = spec->pk_len;
+    const size_t exact_sk = spec->sk_len;
+    const size_t exact_ct = spec->ct_len;
+    const size_t exact_ss = spec->ss_len;
     uint8_t *pk = (uint8_t *)malloc(exact_pk + 64);
-    assert(pk != NULL);
+    uint8_t *ct = (uint8_t *)malloc(exact_ct + 64);
+    uint8_t *sk = (uint8_t *)malloc(exact_sk + 64);
+    assert(pk != NULL && ct != NULL && sk != NULL);
     memset(pk, 0x33, exact_pk + 64);
+    memset(ct, 0x44, exact_ct + 64);
+    memset(sk, 0x55, exact_sk + 64);
 
-    const size_t bad_pk[] = {0, 1, exact_pk - 1, exact_pk + 1, exact_pk + 64};
-    for (size_t i = 0; i < sizeof(bad_pk) / sizeof(bad_pk[0]); i++) {
+    /* Keygen success + OQS_KEM_new failure + OOM #1..#3 + keypair failure */
+    reset_state();
+    OqsKeyPair *kp = spec->ios_keygen();
+    assert(kp != NULL);
+    assert(kp->public_key_length == exact_pk && kp->secret_key_length == exact_sk);
+    oqs_free_keypair(kp);
+    assert(g_cleanse_calls >= 1);
+    assert_no_leaks();
+
+    reset_state();
+    g_fail_kem_new = true;
+    assert(spec->ios_keygen() == NULL);
+    assert(g_alloc_calls == 0);
+    assert_no_leaks();
+
+    for (int k = 1; k <= 3; k++) {
         reset_state();
-        assert(oqs_ml_kem768_encaps(pk, bad_pk[i]) == NULL);
-        assert(g_kem_encaps_calls == 0);
-        assert(g_alloc_calls == 0);
+        g_fail_alloc_on = k;
+        assert(spec->ios_keygen() == NULL);
+        assert(g_kem_keypair_calls == 0);
         assert_no_leaks();
     }
 
-    /* NULL pointer rejected */
     reset_state();
-    assert(oqs_ml_kem768_encaps(NULL, exact_pk) == NULL);
-    assert(g_kem_encaps_calls == 0);
+    g_fail_kem_keypair = true;
+    assert(spec->ios_keygen() == NULL);
+    assert(g_cleanse_calls >= 1 && g_cleanse_bytes >= exact_sk);
     assert_no_leaks();
 
-    /* Exact length succeeds */
+    /* Encaps: bad pk lengths rejected BEFORE allocation or liboqs */
+    const size_t bad_pk[] = {0, 1, exact_pk - 1, exact_pk + 1, exact_pk + 64};
+    for (size_t i = 0; i < sizeof(bad_pk) / sizeof(bad_pk[0]); i++) {
+        reset_state();
+        assert(spec->ios_encaps(pk, bad_pk[i]) == NULL);
+        assert(g_kem_encaps_calls == 0 && g_alloc_calls == 0);
+        assert_no_leaks();
+    }
+
     reset_state();
-    OqsEncapsResult *er = oqs_ml_kem768_encaps(pk, exact_pk);
-    assert(er != NULL);
-    assert(er->ciphertext_length == OQS_KEM_ml_kem_768_length_ciphertext);
-    assert(er->shared_secret_length == OQS_KEM_ml_kem_768_length_shared_secret);
+    assert(spec->ios_encaps(NULL, exact_pk) == NULL);
+    assert(g_kem_encaps_calls == 0 && g_alloc_calls == 0);
+    assert_no_leaks();
+
+    for (int k = 1; k <= 3; k++) {
+        reset_state();
+        g_fail_alloc_on = k;
+        assert(spec->ios_encaps(pk, exact_pk) == NULL);
+        assert(g_kem_encaps_calls == 0);
+        assert_no_leaks();
+    }
+
+    reset_state();
+    g_fail_kem_encaps = true;
+    assert(spec->ios_encaps(pk, exact_pk) == NULL);
+    assert(g_cleanse_calls >= 1 && g_cleanse_bytes >= exact_ss);
+    assert_no_leaks();
+
+    reset_state();
+    OqsEncapsResult *er = spec->ios_encaps(pk, exact_pk);
+    assert(er != NULL && er->ciphertext_length == exact_ct && er->shared_secret_length == exact_ss);
     assert(g_kem_encaps_calls == 1);
     oqs_free_encaps(er);
     assert(g_cleanse_calls >= 1);
     assert_no_leaks();
 
-    free(pk);
-}
-
-static void test_ios_mlkem_decaps_bounds(void) {
-    const size_t exact_ct = OQS_KEM_ml_kem_768_length_ciphertext;
-    const size_t exact_sk = OQS_KEM_ml_kem_768_length_secret_key;
-    uint8_t *ct = (uint8_t *)malloc(exact_ct + 64);
-    uint8_t *sk = (uint8_t *)malloc(exact_sk + 64);
-    assert(ct != NULL && sk != NULL);
-    memset(ct, 0x44, exact_ct + 64);
-    memset(sk, 0x55, exact_sk + 64);
-
-    /* Short and oversized ciphertext lengths rejected BEFORE allocation or liboqs */
+    /* Decaps: bad ct and bad sk rejected BEFORE allocation or liboqs */
     const size_t bad_ct[] = {0, 1, exact_ct - 1, exact_ct + 1, exact_ct + 64};
     for (size_t i = 0; i < sizeof(bad_ct) / sizeof(bad_ct[0]); i++) {
         reset_state();
-        assert(oqs_ml_kem768_decaps(ct, bad_ct[i], sk, exact_sk) == NULL);
-        assert(g_kem_decaps_calls == 0);
-        assert(g_alloc_calls == 0);
+        assert(spec->ios_decaps(ct, bad_ct[i], sk, exact_sk) == NULL);
+        assert(g_kem_decaps_calls == 0 && g_alloc_calls == 0);
         assert_no_leaks();
     }
 
-    /* Short and oversized secret key lengths rejected BEFORE allocation or liboqs */
     const size_t bad_sk[] = {0, 1, exact_sk - 1, exact_sk + 1, exact_sk + 64};
     for (size_t i = 0; i < sizeof(bad_sk) / sizeof(bad_sk[0]); i++) {
         reset_state();
-        assert(oqs_ml_kem768_decaps(ct, exact_ct, sk, bad_sk[i]) == NULL);
-        assert(g_kem_decaps_calls == 0);
-        assert(g_alloc_calls == 0);
+        assert(spec->ios_decaps(ct, exact_ct, sk, bad_sk[i]) == NULL);
+        assert(g_kem_decaps_calls == 0 && g_alloc_calls == 0);
         assert_no_leaks();
     }
 
-    /* NULL pointers rejected */
     reset_state();
-    assert(oqs_ml_kem768_decaps(NULL, exact_ct, sk, exact_sk) == NULL);
-    assert(oqs_ml_kem768_decaps(ct, exact_ct, NULL, exact_sk) == NULL);
-    assert(g_kem_decaps_calls == 0);
-    assert(g_alloc_calls == 0);
+    assert(spec->ios_decaps(NULL, exact_ct, sk, exact_sk) == NULL);
+    assert(spec->ios_decaps(ct, exact_ct, NULL, exact_sk) == NULL);
+    assert(g_kem_decaps_calls == 0 && g_alloc_calls == 0);
     assert_no_leaks();
 
-    /* OOM on calloc (#1) and malloc (#2) */
     for (int k = 1; k <= 2; k++) {
         reset_state();
         g_fail_alloc_on = k;
-        assert(oqs_ml_kem768_decaps(ct, exact_ct, sk, exact_sk) == NULL);
+        assert(spec->ios_decaps(ct, exact_ct, sk, exact_sk) == NULL);
         assert(g_kem_decaps_calls == 0);
         assert_no_leaks();
     }
 
-    /* OQS_KEM_decaps failure cleanses shared secret */
     reset_state();
     g_fail_kem_decaps = true;
-    assert(oqs_ml_kem768_decaps(ct, exact_ct, sk, exact_sk) == NULL);
-    assert(g_cleanse_calls >= 1);
-    assert(g_cleanse_bytes >= OQS_KEM_ml_kem_768_length_shared_secret);
+    assert(spec->ios_decaps(ct, exact_ct, sk, exact_sk) == NULL);
+    assert(g_cleanse_calls >= 1 && g_cleanse_bytes >= exact_ss);
     assert_no_leaks();
 
-    /* Exact lengths succeed */
     reset_state();
-    OqsBuffer *ss = oqs_ml_kem768_decaps(ct, exact_ct, sk, exact_sk);
-    assert(ss != NULL);
-    assert(ss->length == OQS_KEM_ml_kem_768_length_shared_secret);
-    assert(g_kem_decaps_calls == 1);
+    OqsBuffer *ss = spec->ios_decaps(ct, exact_ct, sk, exact_sk);
+    assert(ss != NULL && ss->length == exact_ss && g_kem_decaps_calls == 1);
     oqs_free_buffer(ss);
     assert(g_cleanse_calls >= 1);
     assert_no_leaks();
 
+    free(pk);
     free(ct);
     free(sk);
-}
 
-static void test_ios_keygen_oom_and_success(void) {
-    /* ML-DSA-65 keygen */
-    reset_state();
-    OqsKeyPair *dsa = oqs_ml_dsa65_keygen();
-    assert(dsa != NULL);
-    assert(dsa->public_key_length == OQS_SIG_ml_dsa_65_length_public_key);
-    assert(dsa->secret_key_length == OQS_SIG_ml_dsa_65_length_secret_key);
-    oqs_free_keypair(dsa);
-    assert(g_cleanse_calls >= 1);
-    assert_no_leaks();
-
-    for (int k = 1; k <= 3; k++) {
-        reset_state();
-        g_fail_alloc_on = k;
-        assert(oqs_ml_dsa65_keygen() == NULL);
-        assert(g_sig_keypair_calls == 0);
-        assert_no_leaks();
-    }
-
-    /* ML-KEM-768 keygen */
-    reset_state();
-    OqsKeyPair *kem = oqs_ml_kem768_keygen();
-    assert(kem != NULL);
-    assert(kem->public_key_length == OQS_KEM_ml_kem_768_length_public_key);
-    assert(kem->secret_key_length == OQS_KEM_ml_kem_768_length_secret_key);
-    oqs_free_keypair(kem);
-    assert(g_cleanse_calls >= 1);
-    assert_no_leaks();
-
-    for (int k = 1; k <= 3; k++) {
-        reset_state();
-        g_fail_alloc_on = k;
-        assert(oqs_ml_kem768_keygen() == NULL);
-        assert(g_kem_keypair_calls == 0);
-        assert_no_leaks();
-    }
+    g_tests_passed++;
+    printf("  [PASS] ios_kem_bridge[%s]\n", spec->name);
 }
 
 int main(void) {
     init_mock_jni_table();
 
-    printf("Running OQS Android JNI + iOS C bridge security tests...\n");
-    RUN_TEST(test_jni_mldsa_sign_length_bounds);
-    RUN_TEST(test_jni_mldsa_sign_fault_injection);
-    RUN_TEST(test_jni_mldsa_verify_length_bounds);
-    RUN_TEST(test_jni_mldsa_keygen_and_faults);
-    RUN_TEST(test_jni_mlkem_encaps_length_bounds_and_faults);
-    RUN_TEST(test_jni_mlkem_decaps_length_bounds_and_faults);
-    RUN_TEST(test_jni_mlkem_keygen_and_faults);
-    RUN_TEST(test_ios_mldsa_sign_bounds);
-    RUN_TEST(test_ios_mldsa_verify_bounds);
-    RUN_TEST(test_ios_mlkem_encaps_bounds);
-    RUN_TEST(test_ios_mlkem_decaps_bounds);
-    RUN_TEST(test_ios_keygen_oom_and_success);
+    printf("Running crypto-agile OQS Android JNI + iOS C bridge security tests...\n");
+    for (size_t i = 0; i < sizeof(kSigSpecs) / sizeof(kSigSpecs[0]); i++) {
+        run_jni_sig_sign_suite(&kSigSpecs[i]);
+        run_jni_sig_verify_suite(&kSigSpecs[i]);
+        run_jni_sig_keygen_suite(&kSigSpecs[i]);
+        run_ios_sig_suite(&kSigSpecs[i]);
+    }
+    for (size_t i = 0; i < sizeof(kKemSpecs) / sizeof(kKemSpecs[0]); i++) {
+        run_jni_kem_encaps_suite(&kKemSpecs[i]);
+        run_jni_kem_decaps_suite(&kKemSpecs[i]);
+        run_jni_kem_keygen_suite(&kKemSpecs[i]);
+        run_ios_kem_suite(&kKemSpecs[i]);
+    }
 
     reset_state();
-    printf("All %d OQS bridge security test suites passed.\n", g_tests_passed);
+    printf("All %d OQS bridge security test suites passed (ML-DSA-65, ML-DSA-87, SLH-DSA-SHA2-128f, ML-KEM-768, ML-KEM-1024).\n",
+           g_tests_passed);
     return 0;
 }

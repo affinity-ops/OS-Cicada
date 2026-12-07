@@ -1,61 +1,57 @@
-# Architectural Specification & Whitepaper: The Cicada P2P Gossip Mesh
+# Architectural Specification: The Cicada P2P Gossip Mesh
 
-**A Sovereign, Decentralised P2P Intrusion Detection & Governance Mesh for Autonomous AI Agents**
+**A Self-Hosted P2P Quarantine & Threat-Signal Gossip Mesh for Autonomous AI Agents**
 
-**Author:** Patrick Matthews (Affinity Ops / Affinity Smart AI — `info@affinitysmartai.co.uk`)  
-**Document Status:** Architectural Specification — Implemented in `Sentry_Gateway/internal/gossip`, `internal/threatintel`, and `Mesh_Directory` (`v1.0.3`)  
+**Author:** Patrick Matthews (ASAI / Affinity Ops, UK — `info@affinitysmartai.co.uk`)  
+**Document Status:** Architectural Specification — Core Gossip & Directory Implemented in `Sentry_Gateway/internal/gossip`, `internal/threatintel`, and `Mesh_Directory`  
 **Cross-reference:** See [`RELEASE_SCOPE.md`](../RELEASE_SCOPE.md) and [`docs/PATH_DEPENDENT_ARCHITECTURE_v3.md`](./PATH_DEPENDENT_ARCHITECTURE_v3.md)
 
 > [!NOTE]
-> In `v1.0.3`, lock-free `sync/atomic.Pointer` quarantine reads (`internal/gossip`), anonymised threat intelligence (`internal/threatintel`), and the `Mesh_Directory` peer discovery service are implemented and tested. When a peer registry (`CICADA_GOSSIP_PEERS_CONFIG`) is configured with peer public keys, gossip quarantine batches are dual-signed per node with **Ed25519 + NIST FIPS 204 ML-DSA-65** (`internal/gossip/peer.go`); otherwise nodes authenticate batches using a shared HMAC secret (`CICADA_GOSSIP_SECRET`).
+> Lock-free `sync/atomic.Pointer` quarantine reads (`internal/gossip`), SHA-256-fingerprinted threat indicators (`internal/threatintel`), and the `Mesh_Directory` peer discovery service are implemented and unit-tested. When a peer registry (`CICADA_GOSSIP_PEERS_CONFIG`) is configured with peer public keys, gossip quarantine batches are dual-signed per node with classical `Ed25519` and NIST FIPS 204 `ML-DSA` (`internal/gossip/peer.go`); otherwise nodes authenticate batches with a shared HMAC secret (`CICADA_GOSSIP_SECRET`). Benchmark figures and scope boundaries are documented in [`RELEASE_SCOPE.md`](../RELEASE_SCOPE.md) and [Zenodo v3.1](https://doi.org/10.5281/zenodo.24053801).
 
 ---
 
 ## Abstract
 
-As autonomous AI agents shift from passive wrappers to deterministic tools executing high-privilege system actions, traditional cloud security perimeters collapse. Probabilistic "LLM-on-LLM" firewalls operate within the same semantic space as the vulnerabilities they attempt to mitigate, making them fundamentally susceptible to prompt injection, social engineering, and cognitive runaway. This paper presents Cicada, a decentralized, single-tenant perimeter gateway that enforces deterministic safety constraints on autonomous systems.
+When autonomous AI agents execute tool calls against external APIs, stateless identity checks and LLM-based content filters are insufficient on their own: probabilistic prompt wrappers operate in the same semantic space as the inputs they inspect and can be bypassed by adaptive prompt injection. This document specifies Cicada's self-hosted, single-tenant proxy topology and peer-to-peer (P2P) gossip mesh.
 
-By shifting from a centralized Software-as-a-Service (SaaS) topology to an interconnected peer-to-peer (P2P) mesh of sovereign corporate nodes, Cicada ensures complete data, prompt, and secret sovereignty within the enterprise boundary. Threat intelligence is shared across the network via privacy-preserving, zero-knowledge gossip protocols. We outline the architectural layers of the local gateway, analyze its mitigation of systemic autonomous failures, evaluate its performance profile, and define cryptographically secured mesh governance.
+Instead of routing agent traffic through a centralised multi-tenant SaaS proxy, each organisation runs its own gateway node so prompts, credentials, and audit records stay inside the operator's infrastructure boundary. Threat signals can optionally be exchanged across peers as SHA-256 structural fingerprints rather than raw payloads. The sections below describe the local gateway topology, the P2P gossip protocol, operational tradeoffs, and peer attestation mechanics.
 
 ---
 
-## 1. Introduction & The Paradigm Shift
+## 1. Introduction
 
-Early enterprise AI implementations relied on static, chat-based interfaces. The modern ecosystem, however, is dominated by autonomous execution agents capable of tool call routing, dynamic code generation, and multi-step transactional loops. This autonomy introduces a novel threat surface: probabilistic execution risk.
-
-When an agent is empowered to read, reason, and write to external APIs, it acts as a highly privileged, dynamic entity operating inside static corporate infrastructure. Traditional firewalls cannot inspect these payloads effectively because the threat is not found in a static malware signature, but in the evolving semantic context of a prompt.
+Early AI integrations were limited to interactive chat sessions. Modern agent workflows issue multi-step API calls, invoke tools, and execute generated code against internal and external systems. Static perimeter firewalls cannot easily evaluate these actions because the risk depends on action sequence, data provenance, and tool parameters rather than static packet signatures.
 
 ```
 [Agent Runtime] ──► [Probabilistic Semantic Space] ──► [Target Systems]
-                          │ (Can be Gaslit/Jailbroken)
+                          │ (Susceptible to prompt injection)
                           ▼
-                  [LLM Firewall Wrapper] (Fails)
+                  [LLM Filter Wrapper] (Bypassable)
 ```
 
-Existing solutions attempt to deploy "supervisor" LLMs to monitor worker LLMs. This design is flawed. Because the supervisor is also a probabilistic model, it can be bypassed using indirect prompt injection, obfuscated token manipulation, or resource exhaustion.
-
-Cicada breaks this paradigm by introducing an out-of-band, deterministic gateway proxy. It translates probabilistic agent outputs into rigid, schema-validated infrastructure constraints. Crucially, Cicada rejects the data-pooling liabilities of traditional multi-tenant SaaS architectures in favor of an interconnected mesh of fully sovereign, corporate-hosted sidecars.
+Using a second LLM as a runtime filter adds latency and remains susceptible to indirect prompt injection and adaptive rephrasing. Cicada instead places an out-of-band Go proxy in front of tool and LLM calls to enforce deterministic capability scopes, taint rules, and human-approval gates locally, while keeping traffic inside the operator's own deployment boundary.
 
 ```
-[Agent Runtime] ──► [Cicada Sovereign Gateway] ──► [Target Systems]
-                          │ (Deterministic Controls)
+[Agent Runtime] ──► [Local Sentry Gateway] ──► [Target Systems]
+                          │ (Deterministic & Heuristic Controls)
                           ▼
-                  [Local Vector & Regex Layers]
+                  [Local Policy, Taint & Scan Layers]
                           │
-         (P2P Privacy-Preserving Gossip)
+            (SHA-256 Fingerprint Gossip)
                           ▼
-               [Global Threat Mesh]
+               [Peer Gossip Mesh]
 ```
 
 ---
 
-## 2. Decentralised Architecture & Sovereign Mesh Topology
+## 2. Decentralised Topology
 
-The Cicada deployment topology is split into two components: the Sovereign Local Sentry and the Peer-to-Peer (P2P) Threat Mesh.
+The Cicada deployment topology is split into two components: the Local Sentry Gateway and the Peer-to-Peer (P2P) Gossip Mesh.
 
 ```
 +------------------------------------------------------------+
-|                  ENTERPRISE BOUNDARY (Node A)              |
+|                  OPERATOR BOUNDARY (Node A)                |
 |                                                            |
 |  [Agent Cluster] ──► [Local Sentry Gateway] ──► [Target]   |
 |                                │                           |
@@ -63,10 +59,10 @@ The Cicada deployment topology is split into two components: the Sovereign Local
 |                      [Local State & Cache]                 |
 +------------------------------------------------------------+
                                  ▲
-                                 │  (Zero-Knowledge Gossip)
+                                 │  (Signed SHA-256 Gossip)
                                  ▼
 +------------------------------------------------------------+
-|                  ENTERPRISE BOUNDARY (Node B)              |
+|                  OPERATOR BOUNDARY (Node B)                |
 |                                                            |
 |  [Agent Cluster] ──► [Local Sentry Gateway] ──► [Target]   |
 |                                │                           |
@@ -75,26 +71,26 @@ The Cicada deployment topology is split into two components: the Sovereign Local
 +------------------------------------------------------------+
 ```
 
-### 2.1 The Sovereign Local Sentry
+### 2.1 The Local Sentry Gateway
 
-Each enterprise provisions and hosts its own dedicated Sentry instance. The gateway operates as an on-premises or single-tenant virtual private cloud (VPC) sidecar appliance.
+Each organisation deploys and hosts its own Sentry instance as an on-premises or single-tenant VPC proxy.
 
-* **Zero External Data Leakage:** All prompts, API tokens, user identities, and execution traces remain within the corporate boundary.
-* **Local Cryptographic Isolation:** Cryptographic secrets and API keys are stored in a local vault, injected into headers at the egress proxy layer, and stripped prior to response delivery.
+* **Local Data Residency:** Prompts, user identities, and execution traces remain within the operator's infrastructure boundary.
+* **Header Stripping & Vault Primitives:** Client `Authorization` and `X-Cicada-*` headers are stripped before upstream forwarding. (`internal/auth/kms_proxy.go` provides AES-256-GCM envelope vault primitives; see [`RELEASE_SCOPE.md`](../RELEASE_SCOPE.md) §3 for wiring details.)
 
 ### 2.2 The Interconnected P2P Mesh
 
-Rather than streaming telemetry to a central authority, independent Sentry nodes form an encrypted peer-to-peer network. This allows them to securely share threat intelligence without compromising corporate privacy.
+Rather than streaming raw payloads to a central inspection service, Sentry nodes can exchange authenticated quarantine updates and SHA-256 threat fingerprints peer-to-peer.
 
-* **Privacy-Preserving Indicators of Compromise (IoCs):** When Node A detects a novel attack vector (e.g., a specific indirect prompt injection payload or an anomalous tool-loop sequence), it extracts the structural fingerprint of the threat. It converts this signature into a deterministic hash or a normalized dense vector embedding.
-* **Zero-Knowledge Threat Broadcasts:** Node A broadcasts this cryptographic signature to the mesh via a privacy-preserving gossip protocol.
-* **Proactive Defensibility:** Receiving nodes (Node B, Node C) absorb the signature hash directly into their local blocklists. If their internal agents encounter a matching semantic pattern, the gateway intercepts it immediately. The receiving nodes protect themselves without ever learning the identity, content, or industry of Node A.
+* **Hashed Indicators of Compromise (IoCs):** When Node A records a flagged pattern or quarantine event, it extracts a SHA-256 structural fingerprint rather than forwarding raw prompt text.
+* **Fingerprint-Only Threat Broadcasts:** Node A broadcasts the signed quarantine update or SHA-256 fingerprint across configured peers (`internal/gossip`, `internal/threatintel`). Note: these are cryptographic hash fingerprints, not zero-knowledge proof systems.
+* **Local Enforcement:** Receiving nodes verify the sender's signature against the configured peer registry (or shared HMAC secret) and apply the update to their local atomic quarantine map without receiving the originating payload text.
 
 ---
 
-## 3. The 15-Service Decoupled Architecture
+## 3. Conceptual Service Decomposition
 
-To provide microsecond-level mediation without introducing single points of failure, the Local Sentry is engineered as a decoupled suite of 15 specialized microservices spanning optimized languages (Go for core routing, Python for local embeddings, and Rust/C++ configurations for state management). The system runs as a packaged appliance orchestrated via containerised deployment configurations (start_fleet.sh).
+The repository is structured as a multi-service stack (Go for `Sentry_Gateway`, `Mesh_Directory`, `Shadow_Sandbox`, and `Licensing_Authority`; PHP/Laravel for `Core_API`; Python for `Verification_Swarm`, `Saga_Executor`, and SDK; Next.js/TypeScript for the web portals; Flutter/Dart for the mobile apps). For the exact implemented 15-stage gateway lifecycle and 9-layer `pipeline.Evaluate` mapping, see [`RELEASE_SCOPE.md`](../RELEASE_SCOPE.md) §1.
 
 ### Core Flow Layers
 
@@ -198,16 +194,16 @@ Engineering resilient security systems requires an honest appraisal of operation
 
 ### 5.1 Asynchronous vs. Synchronous Failures (The Redis Posture)
 
-The local state engine utilizes an in-memory Redis cluster for sub-millisecond cache evaluations (internal/agentcache). To preserve high availability across enterprise systems, the telemetry logging and background verification streams operate under a fail-open policy if the local cache crashes.
+The local state engine uses Redis plus an in-memory cache (`internal/agentcache`) to avoid per-request PostgreSQL lookups on the hot path. Asynchronous telemetry logging fails open if the cache is unavailable, while synchronous enforcement gates fail closed according to the table in [`docs/PATH_DEPENDENT_ARCHITECTURE_v3.md`](./PATH_DEPENDENT_ARCHITECTURE_v3.md).
 
-* **The Vulnerability:** An advanced adversary could intentionally flood the local Redis cluster with a targeted Denial of Service (DoS) attack. If the cache crashes, the background telemetry radar is blinded.
-* **The Mitigation:** Cicada splits this posture. While asynchronous logging fails open to prevent app downtime, synchronous validation layers (Layer 4c Capability Gates and Layer 5 CIBA checks) are hard-wired to fail-closed. If the underlying security state cannot be verified, high-privilege tool execution is entirely blocked.
+* **The Tradeoff:** An adversary who disrupts the local Redis instance can degrade background telemetry and rate-tracking visibility.
+* **The Mitigation:** Synchronous capability gates and CIBA approval checks fail closed when required verification state is unavailable, preventing high-impact tool execution from proceeding unverified.
 
 ### 5.2 Streaming Latency and Buffer Constraints
 
-Cicada supports high-performance data processing, achieving a p95 latency profile of 19ms on unified sidecar hardware. This performance is sustained by leveraging atomic pointer lookups (IsQuarantined()) within the local CRDT state machine.
+On the June 2026 single-host `darwin/arm64` k6 benchmark (`tests/k6/results/run_1..5_20260610T182256.json`), `Sentry_Gateway` recorded a dry-run median (`p50`) latency of `14.4 ms` and `p95` mean of `524.9 ms` (`259–818 ms`; see [`RELEASE_SCOPE.md`](../RELEASE_SCOPE.md) §3 for caveats). Quarantine reads on the hot path use lock-free `sync/atomic.Pointer` lookups (`IsQuarantined()`).
 
-However, extracting reliable data traces to prevent data exfiltration requires checking the complete response payload. When an agent requests a server-sent event (SSE) response stream, Cicada buffers the chunks locally to inspect the full data context. As a result, end-users will experience an interactive response style that delivers the completed text block all at once, rather than text that types out word-by-word.
+Because outbound/inbound DLP scanning inspects the full response payload, buffering SSE streams introduces interactive latency: callers receive buffered chunks or the full inspected response rather than unbuffered token-by-token streaming.
 
 ### 5.3 Scalability Bounds of Memory-Mapped CRDTs
 
@@ -233,39 +229,36 @@ While individual nodes run autonomously within their respective networks, findin
 
 ---
 
-## 7. Conclusion
+## 7. Summary
 
-The Cicada architecture demonstrates that securing autonomous AI agents does not require sacrificing data privacy to centralized SaaS platforms, nor does it require relying on fragile LLM-on-LLM guardrails. By combining deterministic proxy layers with a single-tenant, peer-to-peer mesh topology, Cicada provides reliable, low-latency protection against complex agent vulnerabilities. This decentralized design ensures complete corporate data sovereignty while establishing a collaborative, real-time threat intelligence network tailored for modern enterprise infrastructure.
+Running `Sentry_Gateway` inside the operator's own infrastructure keeps prompts and audit records local while allowing peers to share signed quarantine updates and SHA-256 threat fingerprints over HTTP gossip. Exact benchmark boundaries, fail-open/fail-closed defaults, and unimplemented auxiliary features are tracked in [`RELEASE_SCOPE.md`](../RELEASE_SCOPE.md) and [`docs/PATH_DEPENDENT_ARCHITECTURE_v3.md`](./PATH_DEPENDENT_ARCHITECTURE_v3.md).
 
 ---
 
-## Technical Appendix: Gateway Specification Reference
+## Technical Reference
 
-| Parameter | Specification Metric | Enforcement Vector |
+| Parameter | Current Reference Behaviour | Source / Enforcement Vector |
 |---|---|---|
-| Core Routing Latency | 19ms (p95 Profile) | Local Go Ingress/Egress Pipeline |
-| State Memory Footprint | ~40MB per 100,000 Agents | LWW-Element-Set CRDT in L3 Cache |
-| Data Retention Rule | Zero External Leakage | Single-Tenant Local Sovereign Boundary |
-| Canary Accuracy Profile | Zero False-Positives | Static Honeytoken Boundary Tracking |
-| High-Impact Failure Mode | Fail-Closed Stance | Sync Capability Gates & CIBA Checks |
-| State Expiration Limit | 72-Hour Fixed Window | Automated Local Memory Eviction |
-| Gossip Authentication | PQC Hybrid Dual-Signed | Ed25519 + ML-DSA-65 per-peer |
-| Threat Intel Format | SHA-256 Fingerprints | Zero-PII by construction |
-| Mesh Directory | 6 REST endpoints | Peer discovery + threat relay |
+| Dry-Run Latency (June 2026 `darwin/arm64` k6, $N=5$) | `14.4 ms` `p50` mean; `524.9 ms` `p95` mean (`259–818 ms`) | `Sentry_Gateway` (`tests/k6/results/`) |
+| Quarantine Read Path | Lock-free `sync/atomic.Pointer` copy-on-write map | `internal/gossip` |
+| Data Residency | Self-hosted single-tenant deployment | Operator infrastructure |
+| Canary Detection | Multi-encoding match on planted `CICADA_CANARY_*` tokens | `internal/canary` |
+| High-Impact Failure Mode | Fail-closed on CIBA hold timeout / mismatch | `internal/ciba`, `internal/pipeline` |
+| Gossip Authentication | Hybrid Ed25519 + NIST FIPS 204 ML-DSA per-peer (or shared HMAC) | `internal/gossip/peer.go` |
+| Threat Intel Format | SHA-256 structural fingerprints (not raw prompts) | `internal/threatintel` |
+| Mesh Directory | Standalone Go REST service for peer discovery | `Mesh_Directory` |
 
 ---
 
-## Implementation Appendix — Iteration 30 (16 June 2026)
+## Implementation Record — Iteration 30 (16 June 2026)
 
-The following components of this whitepaper have been implemented and verified:
-
-| Whitepaper Section | Implementation | Tests | Status |
+| Section | Implementation | Tests | Status |
 |---|---|---|---|
-| §2.1 Sovereign Local Sentry | Self-hosted binary via `start_fleet.sh` | — | ✅ Implemented |
-| §2.2 P2P Mesh | Gossip mesh with tenant isolation | 10 (mesh_test.go) | ✅ 10/10 PASS |
-| §2.2 Zero-Knowledge Broadcasts | SHA-256 fingerprinted threat signals | 10 (threatintel_test.go) | ✅ 10/10 PASS |
-| §3 Service #12 Gossip Conductor | PQC hybrid dual-signed gossip | 8 (peer_test.go) | ✅ 8/8 PASS |
-| §3 Service #15 Mesh Directory | Standalone Go service | 10 (main_test.go) | ✅ 10/10 PASS |
-| §6.1 Federated Node Licensing | MeshAccess/MeshTier in license claims | Build verified | ✅ Implemented |
-| §6.2 Premium Mesh Directory | REST API + health monitoring | 10 tests | ✅ Implemented |
+| §2.1 Local Sentry | Self-hosted binary via `start_fleet.sh` | — | Implemented |
+| §2.2 P2P Mesh | Gossip mesh with tenant isolation | 10 (`mesh_test.go`) | 10/10 PASS |
+| §2.2 Fingerprint Broadcasts | SHA-256 fingerprinted threat signals | 10 (`threatintel_test.go`) | 10/10 PASS |
+| §3 Gossip Conductor | PQC hybrid dual-signed gossip | 8 (`peer_test.go`) | 8/8 PASS |
+| §3 Mesh Directory | Standalone Go service | 10 (`main_test.go`) | 10/10 PASS |
+| §6.1 Node Licensing | `MeshAccess`/`MeshTier` in license claims | Build verified | Implemented |
+| §6.2 Mesh Directory | REST API + health monitoring | 10 tests | Implemented |
 | **Total** | | **38 tests** | **38/38 PASS** |

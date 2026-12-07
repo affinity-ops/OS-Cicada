@@ -8,6 +8,7 @@ import 'package:aegis_ciba_companion/core/crypto/ed25519_service.dart';
 import 'package:aegis_ciba_companion/core/crypto/ml_dsa_service.dart';
 import 'package:aegis_ciba_companion/core/storage/secure_storage.dart';
 import 'package:aegis_ciba_companion/config/constants.dart';
+import 'package:aegis_ciba_companion/features/alerts/models/alert_model.dart';
 import 'package:aegis_ciba_companion/features/decision/bloc/decision_bloc.dart';
 
 /// In-memory implementation of SecureStorage for testing.
@@ -304,6 +305,156 @@ void main() {
       final sigB64 = await nativeService.sign('hold-payload');
       expect(base64Decode(sigB64).length, equals(3309));
       expect(sigB64, isNot(equals('STUB_ML_DSA65_SIGNATURE')));
+    });
+
+    test('crypto-agile ML-DSA-87 + SLH-DSA-SHA2-128f + ML-KEM-1024 end-to-end', () async {
+      const mockChannel = MethodChannel('com.cicada.aegis/post_quantum_agile_test');
+      final fakeDsa87Pub = Uint8List.fromList(List<int>.filled(2592, 0x87));
+      final fakeDsa87Sec = Uint8List.fromList(List<int>.filled(4896, 0x78));
+      final fakeDsa87Sig = Uint8List.fromList(List<int>.filled(4627, 0x5A));
+      final fakeSlhPub = Uint8List.fromList(List<int>.filled(32, 0x12));
+      final fakeSlhSec = Uint8List.fromList(List<int>.filled(64, 0x34));
+      final fakeSlhSig = Uint8List.fromList(List<int>.filled(17088, 0x9C));
+      final fakeKem1024Pub = Uint8List.fromList(List<int>.filled(1568, 0x10));
+      final fakeKem1024Sec = Uint8List.fromList(List<int>.filled(3168, 0x24));
+      final fakeSharedSecret = Uint8List.fromList(List<int>.filled(32, 0x77));
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(mockChannel, (call) async {
+        switch (call.method) {
+          case 'isAvailable':
+            return true;
+          case 'generateMlDsa87KeyPair':
+            return {'public_key': fakeDsa87Pub, 'secret_key': fakeDsa87Sec};
+          case 'signMlDsa87':
+            return fakeDsa87Sig;
+          case 'generateSlhDsaSha2128fKeyPair':
+            return {'public_key': fakeSlhPub, 'secret_key': fakeSlhSec};
+          case 'signSlhDsaSha2128f':
+            return fakeSlhSig;
+          case 'generateMlKem1024KeyPair':
+            return {'public_key': fakeKem1024Pub, 'secret_key': fakeKem1024Sec};
+          case 'decapsulateMlKem1024':
+            return fakeSharedSecret;
+          default:
+            throw MissingPluginException();
+        }
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(mockChannel, null);
+      });
+
+      final service = MlDsaService(channel: mockChannel);
+      await service.init();
+      await service.generateAndStore(storage);
+
+      expect(service.isAvailable, isTrue);
+      expect(service.activeSigAlg, equals('ML-DSA-87'));
+      expect(service.hasSlhDsaKey, isTrue);
+      expect(service.hasMlKem1024Key, isTrue);
+      expect(base64Decode(service.getMlDsa87PublicKeyBase64()).length, equals(2592));
+      expect(base64Decode(service.getSlhDsaPublicKeyBase64()).length, equals(32));
+      expect(base64Decode(service.getMlKem1024PublicKeyBase64()).length, equals(1568));
+
+      final sig87 = await service.sign('hold-payload');
+      final sigSlh = await service.signSlhDsa('hold-payload');
+      expect(base64Decode(sig87).length, equals(4627));
+      expect(base64Decode(sigSlh).length, equals(17088));
+
+      final reloaded = MlDsaService(channel: mockChannel);
+      await reloaded.init();
+      expect(await reloaded.loadFromStorage(storage), isTrue);
+      expect(reloaded.activeSigAlg, equals('ML-DSA-87'));
+      expect(reloaded.hasSlhDsaKey, isTrue);
+      expect(reloaded.hasMlKem1024Key, isTrue);
+
+      final ss = await reloaded.decapsulate(
+        MlDsaService.algMlKem1024,
+        Uint8List.fromList(List<int>.filled(1568, 0xAA)),
+      );
+      expect(ss, isNotNull);
+      expect(ss!.length, equals(32));
+    });
+
+    test('legacy ML-DSA-65 + ML-KEM-768 backward compatibility from storage', () async {
+      const mockChannel = MethodChannel('com.cicada.aegis/post_quantum_legacy_test');
+      final fakeDsa65Pub = Uint8List.fromList(List<int>.filled(1952, 0x65));
+      final fakeDsa65Sec = Uint8List.fromList(List<int>.filled(4032, 0x56));
+      final fakeDsa65Sig = Uint8List.fromList(List<int>.filled(3309, 0xEE));
+      final fakeKem768Sec = Uint8List.fromList(List<int>.filled(2400, 0x76));
+      final fakeKem768Pub = Uint8List.fromList(List<int>.filled(1184, 0x67));
+      final fakeSs = Uint8List.fromList(List<int>.filled(32, 0x33));
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(mockChannel, (call) async {
+        switch (call.method) {
+          case 'isAvailable':
+            return true;
+          case 'signMlDsa65':
+            return fakeDsa65Sig;
+          case 'decapsulateMlKem768':
+            return fakeSs;
+          default:
+            throw MissingPluginException();
+        }
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(mockChannel, null);
+      });
+
+      String hexOf(List<int> b) =>
+          b.map((x) => x.toRadixString(16).padLeft(2, '0')).join();
+
+      await storage.write(MlDsaService.keyMlDsa65Public, hexOf(fakeDsa65Pub));
+      await storage.write(MlDsaService.keyMlDsa65Secret, hexOf(fakeDsa65Sec));
+      await storage.write(MlDsaService.keyMlKem768Public, hexOf(fakeKem768Pub));
+      await storage.write(MlDsaService.keyMlKem768Secret, hexOf(fakeKem768Sec));
+
+      final legacy = MlDsaService(channel: mockChannel);
+      await legacy.init();
+      expect(await legacy.loadFromStorage(storage), isTrue);
+      expect(legacy.activeSigAlg, equals('ML-DSA-65'));
+      expect(base64Decode(legacy.getPublicKeyBase64()).length, equals(1952));
+
+      final sig65 = await legacy.sign('legacy-hold-payload');
+      expect(base64Decode(sig65).length, equals(3309));
+
+      final ss = await legacy.decapsulate(
+        MlDsaService.algMlKem768,
+        Uint8List.fromList(List<int>.filled(1088, 0xBB)),
+      );
+      expect(ss, isNotNull);
+      expect(ss!.length, equals(32));
+    });
+
+    test('HitlAlert triggers SLH-DSA step-up on critical, tainted, high risk, or explicit flag', () {
+      final base = {
+        'hold_ref': 'h-1',
+        'agent_name': 'agent',
+        'tenant_name': 'tenant',
+        'action_type': 'db/write',
+        'action_detail': 'UPDATE',
+        'semantic_mismatch': 0.1,
+        'velocity': 'NORMAL',
+        'trust_score': 0.9,
+        'severity': 'standard',
+      };
+
+      expect(HitlAlert.fromJson(base).requiresStepUpPqc, isFalse);
+      expect(HitlAlert.fromJson({...base, 'require_step_up_pqc': true}).requiresStepUpPqc, isTrue);
+      expect(HitlAlert.fromJson({...base, 'tainted': true}).requiresStepUpPqc, isTrue);
+      expect(HitlAlert.fromJson({...base, 'severity': 'critical'}).requiresStepUpPqc, isTrue);
+      expect(HitlAlert.fromJson({...base, 'risk_score': 0.85}).requiresStepUpPqc, isTrue);
+
+      final withKem = HitlAlert.fromJson({
+        ...base,
+        'ml_kem_alg': 'ML-KEM-1024',
+        'ml_kem_ciphertext': 'AAAA',
+      });
+      expect(withKem.mlKemAlg, equals('ML-KEM-1024'));
+      expect(withKem.mlKemCiphertext, equals('AAAA'));
     });
   });
 

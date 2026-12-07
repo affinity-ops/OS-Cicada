@@ -97,7 +97,9 @@ var requiredSchema = []SchemaRequirement{
 		Table: "mobile_devices",
 		Columns: []string{
 			"id", "tenant_id", "ed25519_pub", "x25519_pub",
-			"status", "last_heartbeat_at", "ml_dsa65_pub", "ml_kem768_pub",
+			"status", "last_heartbeat_at",
+			"ml_dsa65_pub", "ml_kem768_pub",
+			"pqc_sig_alg", "ml_dsa87_pub", "slh_dsa_pub", "ml_kem1024_pub",
 		},
 	},
 	{

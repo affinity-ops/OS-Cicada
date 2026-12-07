@@ -14,8 +14,8 @@
 ///   BiometricPrompt with CryptoObject — biometric authentication that
 ///   cryptographically binds the signing key unlock to a live biometric scan.
 ///
-/// Post-Quantum — ML-DSA-65 / ML-KEM-768:
-///   Native JNI bindings to liboqs for post-quantum signatures and KEM.
+/// Post-Quantum — ML-DSA-87 / ML-DSA-65 / SLH-DSA-SHA2-128f / ML-KEM-1024 / ML-KEM-768:
+///   Native JNI bindings to liboqs for crypto-agile post-quantum signatures and KEM.
 ///
 /// These channels are invoked by DeviceSecurityService.dart,
 /// BiometricService.dart, and KeystoreService.dart on the Flutter side.
@@ -124,18 +124,16 @@ class MainActivity : FlutterFragmentActivity() {
                 }
             }
 
-        // ── Post-Quantum: ML-DSA-65 / ML-KEM-768 ──────────────────────────
+        // ── Post-Quantum: ML-DSA-87 / ML-DSA-65 / SLH-DSA / ML-KEM-1024 / ML-KEM-768 ──
         // Native JNI interface to liboqs (Open Quantum Safe).
-        // liboqs must be compiled for Android and included as a .so in jniLibs.
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, PQ_CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "isAvailable" -> {
-                        // Probe call from MlDsaService.init() to check if liboqs is linked.
-                        // Uses the static flag set during companion init {} block.
                         android.util.Log.i("CicadaPQ", "isAvailable probe: oqsLoaded=$oqsLoaded")
                         result.success(oqsLoaded)
                     }
+                    // ── ML-DSA-65 (legacy backward compatibility) ──────────
                     "signMlDsa65" -> {
                         val message = call.argument<ByteArray>("message")
                         val secretKey = call.argument<ByteArray>("secret_key")
@@ -143,7 +141,7 @@ class MainActivity : FlutterFragmentActivity() {
                             result.error("INVALID_ARGS", "message and secret_key required", null)
                             return@setMethodCallHandler
                         }
-                        signMlDsa65(message, secretKey, result)
+                        handleSigSign("ML-DSA-65", result) { nativeMlDsa65Sign(message, secretKey) }
                     }
                     "verifyMlDsa65" -> {
                         val message = call.argument<ByteArray>("message")
@@ -153,18 +151,65 @@ class MainActivity : FlutterFragmentActivity() {
                             result.error("INVALID_ARGS", "message, signature, and public_key required", null)
                             return@setMethodCallHandler
                         }
-                        verifyMlDsa65(message, signature, publicKey, result)
+                        handleSigVerify("ML-DSA-65", result) { nativeMlDsa65Verify(message, signature, publicKey) }
                     }
                     "generateMlDsa65KeyPair" -> {
-                        generateMlDsa65KeyPair(result)
+                        handleKeygen("ML-DSA-65", result) { nativeMlDsa65Keygen() }
                     }
+                    // ── ML-DSA-87 (default routine signature) ──────────────
+                    "signMlDsa87" -> {
+                        val message = call.argument<ByteArray>("message")
+                        val secretKey = call.argument<ByteArray>("secret_key")
+                        if (message == null || secretKey == null) {
+                            result.error("INVALID_ARGS", "message and secret_key required", null)
+                            return@setMethodCallHandler
+                        }
+                        handleSigSign("ML-DSA-87", result) { nativeMlDsa87Sign(message, secretKey) }
+                    }
+                    "verifyMlDsa87" -> {
+                        val message = call.argument<ByteArray>("message")
+                        val signature = call.argument<ByteArray>("signature")
+                        val publicKey = call.argument<ByteArray>("public_key")
+                        if (message == null || signature == null || publicKey == null) {
+                            result.error("INVALID_ARGS", "message, signature, and public_key required", null)
+                            return@setMethodCallHandler
+                        }
+                        handleSigVerify("ML-DSA-87", result) { nativeMlDsa87Verify(message, signature, publicKey) }
+                    }
+                    "generateMlDsa87KeyPair" -> {
+                        handleKeygen("ML-DSA-87", result) { nativeMlDsa87Keygen() }
+                    }
+                    // ── SLH-DSA-SHA2-128f (cross-family FIPS 205 step-up) ──
+                    "signSlhDsaSha2128f" -> {
+                        val message = call.argument<ByteArray>("message")
+                        val secretKey = call.argument<ByteArray>("secret_key")
+                        if (message == null || secretKey == null) {
+                            result.error("INVALID_ARGS", "message and secret_key required", null)
+                            return@setMethodCallHandler
+                        }
+                        handleSigSign("SLH-DSA-SHA2-128f", result) { nativeSlhDsaSha2128fSign(message, secretKey) }
+                    }
+                    "verifySlhDsaSha2128f" -> {
+                        val message = call.argument<ByteArray>("message")
+                        val signature = call.argument<ByteArray>("signature")
+                        val publicKey = call.argument<ByteArray>("public_key")
+                        if (message == null || signature == null || publicKey == null) {
+                            result.error("INVALID_ARGS", "message, signature, and public_key required", null)
+                            return@setMethodCallHandler
+                        }
+                        handleSigVerify("SLH-DSA-SHA2-128f", result) { nativeSlhDsaSha2128fVerify(message, signature, publicKey) }
+                    }
+                    "generateSlhDsaSha2128fKeyPair" -> {
+                        handleKeygen("SLH-DSA-SHA2-128f", result) { nativeSlhDsaSha2128fKeygen() }
+                    }
+                    // ── ML-KEM-768 (legacy backward compatibility) ─────────
                     "encapsulateMlKem768" -> {
                         val publicKey = call.argument<ByteArray>("public_key")
                         if (publicKey == null) {
                             result.error("INVALID_ARGS", "public_key required", null)
                             return@setMethodCallHandler
                         }
-                        encapsulateMlKem768(publicKey, result)
+                        handleKemEncaps("ML-KEM-768", result) { nativeMlKem768Encaps(publicKey) }
                     }
                     "decapsulateMlKem768" -> {
                         val ciphertext = call.argument<ByteArray>("ciphertext")
@@ -173,10 +218,31 @@ class MainActivity : FlutterFragmentActivity() {
                             result.error("INVALID_ARGS", "ciphertext and secret_key required", null)
                             return@setMethodCallHandler
                         }
-                        decapsulateMlKem768(ciphertext, secretKey, result)
+                        handleKemDecaps("ML-KEM-768", result) { nativeMlKem768Decaps(ciphertext, secretKey) }
                     }
                     "generateMlKem768KeyPair" -> {
-                        generateMlKem768KeyPair(result)
+                        handleKeygen("ML-KEM-768", result) { nativeMlKem768Keygen() }
+                    }
+                    // ── ML-KEM-1024 (default KEM) ──────────────────────────
+                    "encapsulateMlKem1024" -> {
+                        val publicKey = call.argument<ByteArray>("public_key")
+                        if (publicKey == null) {
+                            result.error("INVALID_ARGS", "public_key required", null)
+                            return@setMethodCallHandler
+                        }
+                        handleKemEncaps("ML-KEM-1024", result) { nativeMlKem1024Encaps(publicKey) }
+                    }
+                    "decapsulateMlKem1024" -> {
+                        val ciphertext = call.argument<ByteArray>("ciphertext")
+                        val secretKey = call.argument<ByteArray>("secret_key")
+                        if (ciphertext == null || secretKey == null) {
+                            result.error("INVALID_ARGS", "ciphertext and secret_key required", null)
+                            return@setMethodCallHandler
+                        }
+                        handleKemDecaps("ML-KEM-1024", result) { nativeMlKem1024Decaps(ciphertext, secretKey) }
+                    }
+                    "generateMlKem1024KeyPair" -> {
+                        handleKeygen("ML-KEM-1024", result) { nativeMlKem1024Keygen() }
                     }
                     else -> result.notImplemented()
                 }
@@ -460,142 +526,143 @@ class MainActivity : FlutterFragmentActivity() {
         }
 
         // ── JNI native method declarations ──────────────────────────────────
-        // These are implemented in C/C++ and compiled into liboqs_jni.so.
-        // If the library is not loaded, these throw UnsatisfiedLinkError
-        // which we catch and return stubs.
+        // Implemented in android/app/src/main/cpp/oqs_jni.c (liboqs_jni.so).
 
         @JvmStatic external fun nativeMlDsa65Sign(message: ByteArray, secretKey: ByteArray): ByteArray?
         @JvmStatic external fun nativeMlDsa65Verify(message: ByteArray, signature: ByteArray, publicKey: ByteArray): Boolean
         @JvmStatic external fun nativeMlDsa65Keygen(): Array<ByteArray>? // [publicKey, secretKey]
+
+        @JvmStatic external fun nativeMlDsa87Sign(message: ByteArray, secretKey: ByteArray): ByteArray?
+        @JvmStatic external fun nativeMlDsa87Verify(message: ByteArray, signature: ByteArray, publicKey: ByteArray): Boolean
+        @JvmStatic external fun nativeMlDsa87Keygen(): Array<ByteArray>? // [publicKey, secretKey]
+
+        @JvmStatic external fun nativeSlhDsaSha2128fSign(message: ByteArray, secretKey: ByteArray): ByteArray?
+        @JvmStatic external fun nativeSlhDsaSha2128fVerify(message: ByteArray, signature: ByteArray, publicKey: ByteArray): Boolean
+        @JvmStatic external fun nativeSlhDsaSha2128fKeygen(): Array<ByteArray>? // [publicKey, secretKey]
+
         @JvmStatic external fun nativeMlKem768Encaps(publicKey: ByteArray): Array<ByteArray>? // [ciphertext, sharedSecret]
         @JvmStatic external fun nativeMlKem768Decaps(ciphertext: ByteArray, secretKey: ByteArray): ByteArray?
         @JvmStatic external fun nativeMlKem768Keygen(): Array<ByteArray>? // [publicKey, secretKey]
+
+        @JvmStatic external fun nativeMlKem1024Encaps(publicKey: ByteArray): Array<ByteArray>? // [ciphertext, sharedSecret]
+        @JvmStatic external fun nativeMlKem1024Decaps(ciphertext: ByteArray, secretKey: ByteArray): ByteArray?
+        @JvmStatic external fun nativeMlKem1024Keygen(): Array<ByteArray>? // [publicKey, secretKey]
     }
 
-    // ── ML-DSA-65 (Signing) ─────────────────────────────────────────────────
+    // ── Generic Hardened JNI Dispatchers ────────────────────────────────────
 
-    private fun signMlDsa65(message: ByteArray, secretKey: ByteArray, result: MethodChannel.Result) {
+    private fun handleSigSign(
+        algName: String,
+        result: MethodChannel.Result,
+        block: () -> ByteArray?
+    ) {
         try {
-            val signature = nativeMlDsa65Sign(message, secretKey)
+            val signature = block()
             if (signature != null) {
                 result.success(signature)
             } else {
-                result.error("PQ_SIGN_ERROR", "ML-DSA-65 signing returned null", null)
+                result.error("PQ_SIGN_ERROR", "$algName signing returned null", null)
             }
         } catch (e: UnsatisfiedLinkError) {
-            // liboqs not compiled for this platform — return stub.
             result.error("PQ_NOT_AVAILABLE",
-                "liboqs JNI not loaded. ML-DSA-65 requires native library. " +
-                "See build instructions in MainActivity.kt.", null)
+                "liboqs JNI not loaded. $algName requires native library.", null)
         } catch (e: IllegalArgumentException) {
-            result.error("INVALID_ARGS", e.message ?: "Invalid ML-DSA-65 signing arguments", null)
+            result.error("INVALID_ARGS", e.message ?: "Invalid $algName signing arguments", null)
         } catch (e: OutOfMemoryError) {
-            result.error("PQ_OOM_ERROR", e.message ?: "Out of memory during ML-DSA-65 signing", null)
+            result.error("PQ_OOM_ERROR", e.message ?: "Out of memory during $algName signing", null)
         } catch (e: RuntimeException) {
-            result.error("PQ_SIGN_ERROR", e.message ?: "ML-DSA-65 signing failed", null)
+            result.error("PQ_SIGN_ERROR", e.message ?: "$algName signing failed", null)
         }
     }
 
-    private fun verifyMlDsa65(
-        message: ByteArray, signature: ByteArray, publicKey: ByteArray,
-        result: MethodChannel.Result
+    private fun handleSigVerify(
+        algName: String,
+        result: MethodChannel.Result,
+        block: () -> Boolean
     ) {
         try {
-            result.success(nativeMlDsa65Verify(message, signature, publicKey))
+            result.success(block())
         } catch (e: UnsatisfiedLinkError) {
             result.error("PQ_NOT_AVAILABLE", "liboqs JNI not loaded", null)
         } catch (e: IllegalArgumentException) {
-            result.error("INVALID_ARGS", e.message ?: "Invalid ML-DSA-65 verification arguments", null)
+            result.error("INVALID_ARGS", e.message ?: "Invalid $algName verification arguments", null)
         } catch (e: OutOfMemoryError) {
-            result.error("PQ_OOM_ERROR", e.message ?: "Out of memory during ML-DSA-65 verification", null)
+            result.error("PQ_OOM_ERROR", e.message ?: "Out of memory during $algName verification", null)
         } catch (e: RuntimeException) {
-            result.error("PQ_VERIFY_ERROR", e.message ?: "ML-DSA-65 verification failed", null)
+            result.error("PQ_VERIFY_ERROR", e.message ?: "$algName verification failed", null)
         }
     }
 
-    private fun generateMlDsa65KeyPair(result: MethodChannel.Result) {
+    private fun handleKeygen(
+        algName: String,
+        result: MethodChannel.Result,
+        block: () -> Array<ByteArray>?
+    ) {
         try {
-            val keys = nativeMlDsa65Keygen()
+            val keys = block()
             if (keys != null && keys.size == 2) {
                 result.success(mapOf(
                     "public_key" to keys[0],
                     "secret_key" to keys[1]
                 ))
             } else {
-                result.error("PQ_KEYGEN_ERROR", "ML-DSA-65 keygen returned null", null)
+                result.error("PQ_KEYGEN_ERROR", "$algName keygen returned null", null)
             }
         } catch (e: UnsatisfiedLinkError) {
             result.error("PQ_NOT_AVAILABLE", "liboqs JNI not loaded", null)
         } catch (e: OutOfMemoryError) {
-            result.error("PQ_OOM_ERROR", e.message ?: "Out of memory during ML-DSA-65 keygen", null)
+            result.error("PQ_OOM_ERROR", e.message ?: "Out of memory during $algName keygen", null)
         } catch (e: RuntimeException) {
-            result.error("PQ_KEYGEN_ERROR", e.message ?: "ML-DSA-65 keygen failed", null)
+            result.error("PQ_KEYGEN_ERROR", e.message ?: "$algName keygen failed", null)
         }
     }
 
-    // ── ML-KEM-768 (Key Encapsulation) ──────────────────────────────────────
-
-    private fun encapsulateMlKem768(publicKey: ByteArray, result: MethodChannel.Result) {
+    private fun handleKemEncaps(
+        algName: String,
+        result: MethodChannel.Result,
+        block: () -> Array<ByteArray>?
+    ) {
         try {
-            val encaps = nativeMlKem768Encaps(publicKey)
+            val encaps = block()
             if (encaps != null && encaps.size == 2) {
                 result.success(mapOf(
                     "ciphertext" to encaps[0],
                     "shared_secret" to encaps[1]
                 ))
             } else {
-                result.error("PQ_ENCAPS_ERROR", "ML-KEM-768 encapsulation returned null", null)
+                result.error("PQ_ENCAPS_ERROR", "$algName encapsulation returned null", null)
             }
         } catch (e: UnsatisfiedLinkError) {
             result.error("PQ_NOT_AVAILABLE", "liboqs JNI not loaded", null)
         } catch (e: IllegalArgumentException) {
-            result.error("INVALID_ARGS", e.message ?: "Invalid ML-KEM-768 public key", null)
+            result.error("INVALID_ARGS", e.message ?: "Invalid $algName public key", null)
         } catch (e: OutOfMemoryError) {
-            result.error("PQ_OOM_ERROR", e.message ?: "Out of memory during ML-KEM-768 encapsulation", null)
+            result.error("PQ_OOM_ERROR", e.message ?: "Out of memory during $algName encapsulation", null)
         } catch (e: RuntimeException) {
-            result.error("PQ_ENCAPS_ERROR", e.message ?: "ML-KEM-768 encapsulation failed", null)
+            result.error("PQ_ENCAPS_ERROR", e.message ?: "$algName encapsulation failed", null)
         }
     }
 
-    private fun decapsulateMlKem768(
-        ciphertext: ByteArray, secretKey: ByteArray,
-        result: MethodChannel.Result
+    private fun handleKemDecaps(
+        algName: String,
+        result: MethodChannel.Result,
+        block: () -> ByteArray?
     ) {
         try {
-            val sharedSecret = nativeMlKem768Decaps(ciphertext, secretKey)
+            val sharedSecret = block()
             if (sharedSecret != null) {
                 result.success(sharedSecret)
             } else {
-                result.error("PQ_DECAPS_ERROR", "ML-KEM-768 decapsulation returned null", null)
+                result.error("PQ_DECAPS_ERROR", "$algName decapsulation returned null", null)
             }
         } catch (e: UnsatisfiedLinkError) {
             result.error("PQ_NOT_AVAILABLE", "liboqs JNI not loaded", null)
         } catch (e: IllegalArgumentException) {
-            result.error("INVALID_ARGS", e.message ?: "Invalid ML-KEM-768 decapsulation arguments", null)
+            result.error("INVALID_ARGS", e.message ?: "Invalid $algName decapsulation arguments", null)
         } catch (e: OutOfMemoryError) {
-            result.error("PQ_OOM_ERROR", e.message ?: "Out of memory during ML-KEM-768 decapsulation", null)
+            result.error("PQ_OOM_ERROR", e.message ?: "Out of memory during $algName decapsulation", null)
         } catch (e: RuntimeException) {
-            result.error("PQ_DECAPS_ERROR", e.message ?: "ML-KEM-768 decapsulation failed", null)
-        }
-    }
-
-    private fun generateMlKem768KeyPair(result: MethodChannel.Result) {
-        try {
-            val keys = nativeMlKem768Keygen()
-            if (keys != null && keys.size == 2) {
-                result.success(mapOf(
-                    "public_key" to keys[0],
-                    "secret_key" to keys[1]
-                ))
-            } else {
-                result.error("PQ_KEYGEN_ERROR", "ML-KEM-768 keygen returned null", null)
-            }
-        } catch (e: UnsatisfiedLinkError) {
-            result.error("PQ_NOT_AVAILABLE", "liboqs JNI not loaded", null)
-        } catch (e: OutOfMemoryError) {
-            result.error("PQ_OOM_ERROR", e.message ?: "Out of memory during ML-KEM-768 keygen", null)
-        } catch (e: RuntimeException) {
-            result.error("PQ_KEYGEN_ERROR", e.message ?: "ML-KEM-768 keygen failed", null)
+            result.error("PQ_DECAPS_ERROR", e.message ?: "$algName decapsulation failed", null)
         }
     }
 }

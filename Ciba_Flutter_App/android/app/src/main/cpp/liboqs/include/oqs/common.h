@@ -19,6 +19,61 @@
 extern "C" {
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+/**
+ * @def IGNORE_UNUSED_FUNC
+ *
+ * @brief suppress compiler warning for unused functions
+ */
+#define IGNORE_UNUSED_FUNC __attribute__((unused))
+#else
+/**
+ * @def IGNORE_UNUSED_FUNC
+ *
+ * @brief __attribute__((unused)) is unique to GNU C and/or Clang ecosystem,
+ */
+#define IGNORE_UNUSED_FUNC
+#endif
+
+#if defined(OQS_DISABLE_MEM_BLACK_BOX)
+
+#warning "DANGER: OQS_DISABLE_MEM_BLACK_BOX is for internal testing only"
+#warning "disabling optimization barrier may introduce side channels"
+/**
+ * @def OQS_MEM_BLACK_BOX
+ *
+ * @brief Optimization barrier is disabled explicitly
+ */
+#define OQS_MEM_BLACK_BOX(v) (void)v
+
+#elif defined(__GNUC__) || defined(__clang__)
+
+/**
+ * @def OQS_MEM_BLACK_BOX
+ *
+ * @brief prevent compiler from optimizing on secret values. Within GNU C and
+ * Clang ecosystem, inline ASM is the preferred method.
+ */
+#define OQS_MEM_BLACK_BOX(v)                                                   \
+    do {                                                                       \
+        __asm__ volatile("" : "+r"(v) :);                                      \
+    } while (0)
+
+#else
+
+#pragma message("WARNING: non-GNUC/Clang toolchain detected. liboqs cannot     \
+                 guarantee optimization barrier on unsupported platforms.      \
+                 Compiler may introduce non-constant-time behaviors. Please    \
+                 verify generated assembly and proceed with caution.")
+/**
+ * @def OQS_MEM_BLACK_BOX
+ *
+ * @brief On non-GNUC/Clang platforms, liboqs does not provide optimization
+ * barrier guarantees
+ */
+#define OQS_MEM_BLACK_BOX(v) (void)v
+#endif
+
 /**
  * Macro for terminating the program if x is
  * a null pointer.
@@ -31,40 +86,6 @@ extern "C" {
       exit(EXIT_FAILURE);                                                      \
     }                                                                          \
   } while (0)
-
-/**
- * This macro is intended to replace those assert()s
- * involving side-effecting statements in aes/aes_ossl.c.
- *
- * assert() becomes a no-op when -DNDEBUG is defined,
- * which causes compilation failures when the statement
- * being checked also results in side-effects.
- *
- * This is a temporary workaround until a better error
- * handling strategy is developed.
- */
-#ifdef OQS_USE_OPENSSL
-#ifdef OPENSSL_NO_STDIO
-#define OQS_OPENSSL_GUARD(x)                                                   \
-  do {                                                                         \
-    if (1 != (x)) {                                                            \
-      fprintf(stderr, "Error return value from OpenSSL API: %d. Exiting.\n",   \
-              x);                                                              \
-      exit(EXIT_FAILURE);                                                      \
-    }                                                                          \
-  } while (0)
-#else // OPENSSL_NO_STDIO
-#define OQS_OPENSSL_GUARD(x)                                                   \
-  do {                                                                         \
-    if (1 != (x)) {                                                            \
-      fprintf(stderr, "Error return value from OpenSSL API: %d. Exiting.\n",   \
-              x);                                                              \
-      OSSL_FUNC(ERR_print_errors_fp)(stderr);                                  \
-      exit(EXIT_FAILURE);                                                      \
-    }                                                                          \
-  } while (0)
-#endif // OPENSSL_NO_STDIO
-#endif // OQS_USE_OPENSSL
 
 /**
  * Certain functions (such as OQS_randombytes_openssl in
@@ -85,11 +106,15 @@ extern "C" {
  *
  * By default the visibility of all the symbols is defined to "hidden"
  * Only the library API should be marked as default
+ * On Windows, symbols are marked as exported only when building as a shared
+ * library.
  *
  * Example: OQS_API return_value function_name(void);
  */
-#if defined(_WIN32)
+#if defined(_WIN32) && defined(BUILD_SHARED_LIBS)
 #define OQS_API __declspec(dllexport)
+#elif defined(_WIN32)
+#define OQS_API
 #else
 #define OQS_API __attribute__((visibility("default")))
 #endif
@@ -101,6 +126,12 @@ extern "C" {
 
 /**
  * Represents return values from functions.
+ *
+ * Functions declared to return OQS_STATUS must return one of the values below.
+ * Algorithm implementations imported into liboqs must return OQS_SUCCESS on
+ * success and OQS_ERROR for generic failures. Implementations with their own
+ * status codes must translate them in the upstream integration layer before
+ * exposing the function to liboqs.
  *
  * Callers should compare with the symbol rather than the individual value.
  * For example,

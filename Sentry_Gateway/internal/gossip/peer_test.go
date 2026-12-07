@@ -51,7 +51,10 @@ func TestPeerDualSignatureVerification(t *testing.T) {
 }
 
 func TestPeerEd25519OnlyFallback(t *testing.T) {
-	// Peer has no ML-DSA-65 key (pre-upgrade node) — Ed25519-only should work
+	// Explicit dev/rollout override required because production PQC enforcement is fail-closed.
+	t.Setenv("CICADA_ENFORCE_PQC", "false")
+
+	// Peer has no PQC key (pre-upgrade node) — Ed25519-only works only when enforcement is disabled.
 	pub, priv := genEd25519()
 	pubB64 := base64.StdEncoding.EncodeToString(pub)
 
@@ -66,7 +69,64 @@ func TestPeerEd25519OnlyFallback(t *testing.T) {
 	edSig, _ := SignBatch(payload, priv, "") // no PQC key
 
 	if err := VerifyBatchSignature(payload, peer, edSig, ""); err != nil {
-		t.Errorf("Ed25519-only fallback should pass for pre-upgrade peer: %v", err)
+		t.Errorf("Ed25519-only fallback should pass when CICADA_ENFORCE_PQC=false: %v", err)
+	}
+}
+
+func TestPeerMLDSA87DualSignatureAndFailClosed(t *testing.T) {
+	pub, priv := genEd25519()
+	pubB64 := base64.StdEncoding.EncodeToString(pub)
+	pub87, priv87, err := pqc.GenerateMLDSA87Keypair()
+	if err != nil {
+		t.Fatalf("GenerateMLDSA87Keypair: %v", err)
+	}
+
+	peer87 := &PeerIdentity{
+		NodeID:     "pqc87-peer",
+		TenantID:   "tenant-alpha",
+		Ed25519Pub: pubB64,
+		PqcSigAlg:  pqc.AlgMLDSA87,
+		MlDsa87Pub: pub87,
+	}
+
+	payload := []byte("compressed gossip batch signed with ML-DSA-87")
+	edSig, alg, sig87 := SignBatchAgile(payload, priv, pqc.AlgMLDSA87, priv87)
+	if alg != pqc.AlgMLDSA87 {
+		t.Fatalf("expected alg ML-DSA-87, got %q", alg)
+	}
+
+	// 1. Valid Ed25519 + ML-DSA-87 passes under fail-closed default.
+	t.Setenv("CICADA_ENFORCE_PQC", "")
+	t.Setenv("CICADA_DEV_MODE", "")
+	if err := VerifyBatchSignatureAgile(payload, peer87, edSig, alg, sig87); err != nil {
+		t.Fatalf("expected valid ML-DSA-87 batch to pass: %v", err)
+	}
+
+	// 2. Downgrade attempt claiming ML-DSA-65 on ML-DSA-87 peer rejected.
+	if err := VerifyBatchSignatureAgile(payload, peer87, edSig, pqc.AlgMLDSA65, sig87); err == nil {
+		t.Fatal("expected downgrade claim on ML-DSA-87 peer to be rejected")
+	}
+
+	// 3. Classical-only peer rejected under fail-closed production default.
+	classicalPeer := &PeerIdentity{
+		NodeID:     "classical-peer",
+		Ed25519Pub: pubB64,
+	}
+	if err := VerifyBatchSignature(payload, classicalPeer, edSig, ""); err == nil {
+		t.Fatal("expected classical-only gossip batch to be REJECTED under fail-closed default")
+	}
+
+	// 4. CICADA_MIN_PQC_LEVEL=87 rejects ML-DSA-65 peer.
+	pub65, priv65, _ := pqc.GenerateMLDSA65Keypair()
+	peer65 := &PeerIdentity{
+		NodeID:     "pqc65-peer",
+		Ed25519Pub: pubB64,
+		MlDsa65Pub: pub65,
+	}
+	edSig65, sig65 := SignBatch(payload, priv, priv65)
+	t.Setenv("CICADA_MIN_PQC_LEVEL", "87")
+	if err := VerifyBatchSignature(payload, peer65, edSig65, sig65); err == nil {
+		t.Fatal("expected ML-DSA-65 peer batch to be REJECTED when CICADA_MIN_PQC_LEVEL=87")
 	}
 }
 

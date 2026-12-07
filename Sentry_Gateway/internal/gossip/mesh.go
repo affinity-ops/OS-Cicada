@@ -18,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/asai/cicada/sentry/pkg/pqc"
 )
 
 // Multi-node transport:
@@ -102,7 +104,8 @@ type Mesh struct {
 	LocalNodeID    string
 	LocalTenantID  string              // Tenant ID from the verified license — scopes all gossip
 	LocalEdPrivKey ed25519.PrivateKey   // Ed25519 private key for signing outbound gossip
-	LocalMLDSAPriv string              // ML-DSA-65 private key (base64) for PQC signing — empty if not configured
+	LocalPqcAlg    string              // "ML-DSA-87" (default) or "ML-DSA-65"
+	LocalMLDSAPriv string              // ML-DSA-87 or ML-DSA-65 private key (base64) for PQC signing — empty if not configured
 	Peers          *PeerRegistry       // Known peer public keys for dual-sig verification
 	StatePointer   atomic.Value        // High-Frequency Lock-Free Read State
 	StateMutex     sync.Mutex          // Protects strictly the Writer updates (Double-Buffering)
@@ -118,7 +121,8 @@ type MeshConfig struct {
 	NodeID      string
 	TenantID    string
 	EdPrivKey   ed25519.PrivateKey
-	MLDSAPriv   string         // base64-encoded ML-DSA-65 private key, or "" if PQC not configured
+	PqcSigAlg   string         // "ML-DSA-87" (default) or "ML-DSA-65" (auto-detected if empty)
+	MLDSAPriv   string         // base64-encoded ML-DSA-87 or ML-DSA-65 private key, or "" if PQC not configured
 	Peers       *PeerRegistry  // nil = use legacy CICADA_GOSSIP_PEERS env var
 }
 
@@ -130,10 +134,17 @@ func NewMesh(nodeID, tenantID string) *Mesh {
 }
 
 func NewMeshWithConfig(cfg MeshConfig) *Mesh {
+	pqcAlg := cfg.PqcSigAlg
+	if pqcAlg == "" && cfg.MLDSAPriv != "" {
+		if detected, err := pqc.DetectMLDSAPrivateKeyAlg(cfg.MLDSAPriv); err == nil {
+			pqcAlg = detected
+		}
+	}
 	m := &Mesh{
 		LocalNodeID:    cfg.NodeID,
 		LocalTenantID:  cfg.TenantID,
 		LocalEdPrivKey: cfg.EdPrivKey,
+		LocalPqcAlg:    pqcAlg,
 		LocalMLDSAPriv: cfg.MLDSAPriv,
 		Peers:          cfg.Peers,
 		broadcastQ:     make(chan string, 10000), // Protect against memory overflow during 1,000-agent spike
@@ -155,7 +166,11 @@ func NewMeshWithConfig(cfg MeshConfig) *Mesh {
 	if cfg.TenantID != "" {
 		pqcStatus := "Ed25519-only"
 		if cfg.MLDSAPriv != "" {
-			pqcStatus = "Ed25519 + ML-DSA-65 (PQC hybrid)"
+			algLabel := pqcAlg
+			if algLabel == "" {
+				algLabel = pqc.DefaultSigAlg
+			}
+			pqcStatus = "Ed25519 + " + algLabel + " (PQC hybrid)"
 		}
 		log.Printf("[GOSSIP] Mesh initialized for tenant %s on node %s [auth: %s]", cfg.TenantID, cfg.NodeID, pqcStatus)
 	}
@@ -271,16 +286,12 @@ func (m *Mesh) shipCompressedBatch(batch []string) {
 	payload := make([]byte, len(raw))
 	copy(payload, raw)
 
-	// ── PQC Hybrid Authentication (Ed25519 + ML-DSA-65) ─────────────
-	// Phase 2: Dual-sign the compressed payload. Mirrors the license
-	// enforcement pattern from enforcer.go. If no local keys are
-	// configured, fall back to HMAC for backward compatibility.
-	var edSigB64, mldsaSigB64 string
+	// ── PQC Hybrid Authentication (Ed25519 + ML-DSA-87 / ML-DSA-65) ──
+	var edSigB64, pqcAlgOut, mldsaSigB64 string
 	var hmacHeader string
 
 	if m.LocalEdPrivKey != nil {
-		// PQC hybrid path — dual-sign with Ed25519 + ML-DSA-65
-		edSigB64, mldsaSigB64 = SignBatch(payload, m.LocalEdPrivKey, m.LocalMLDSAPriv)
+		edSigB64, pqcAlgOut, mldsaSigB64 = SignBatchAgile(payload, m.LocalEdPrivKey, m.LocalPqcAlg, m.LocalMLDSAPriv)
 	}
 	// Legacy HMAC is attached whenever a shared secret is configured so that
 	// receivers still in HMAC mode keep working during a rolling upgrade.
@@ -314,7 +325,13 @@ func (m *Mesh) shipCompressedBatch(batch []string) {
 				req.Header.Set("X-Gossip-Sig-Ed25519", edSigB64)
 			}
 			if mldsaSigB64 != "" {
-				req.Header.Set("X-Gossip-Sig-MLDSA65", mldsaSigB64)
+				if pqcAlgOut == pqc.AlgMLDSA87 {
+					req.Header.Set("X-Gossip-Sig-MLDSA87", mldsaSigB64)
+					req.Header.Set("X-Gossip-Sig-PQC-Alg", pqc.AlgMLDSA87)
+				} else {
+					req.Header.Set("X-Gossip-Sig-MLDSA65", mldsaSigB64)
+					req.Header.Set("X-Gossip-Sig-PQC-Alg", pqc.AlgMLDSA65)
+				}
 			}
 			if hmacHeader != "" {
 				req.Header.Set("X-Gossip-HMAC", hmacHeader)

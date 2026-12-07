@@ -17,6 +17,7 @@ import (
 
 	"github.com/asai/cicada/licensing/internal/crypto"
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
+	"github.com/cloudflare/circl/sign/mldsa/mldsa87"
 )
 
 type BinaryManifest struct {
@@ -25,7 +26,11 @@ type BinaryManifest struct {
 	BuildDate        time.Time `json:"build_date"`
 	SHA256Hash       string    `json:"sha256_hash"`
 	SignatureEd25519 string    `json:"sig_ed25519"`
-	SignatureMLDSA65 string    `json:"sig_mldsa65"`
+	PqcSigAlg        string    `json:"pqc_sig_alg,omitempty"`
+	SignatureMLDSA87 string    `json:"sig_mldsa87,omitempty"`
+	SLHDSAAlg        string    `json:"slh_dsa_alg,omitempty"`
+	SignatureSLHDSA  string    `json:"sig_slh_dsa,omitempty"`
+	SignatureMLDSA65 string    `json:"sig_mldsa65,omitempty"`
 }
 
 func main() {
@@ -44,7 +49,6 @@ func main() {
 
 	binaryName := filepath.Base(*binaryPath)
 
-	// 1. Read binary and compute SHA256 hash
 	fmt.Printf("[*] Reading binary: %s\n", *binaryPath)
 	data, err := os.ReadFile(*binaryPath)
 	if err != nil {
@@ -55,52 +59,69 @@ func main() {
 	hashHex := fmt.Sprintf("%x", hash)
 	fmt.Printf("[*] SHA-256 Hash: %s\n", hashHex)
 
-	// 2. Load the Highly-Secure Master Keys
 	fmt.Printf("[*] Loading Master Keys from %s...\n", *keysFile)
 	keys, err := crypto.LoadMasterKeys(*keysFile)
 	if err != nil {
 		log.Fatalf("Failed to load master keys: %v", err)
 	}
 
-	// 3. Decode the classical Ed25519 private key from the master vault.
 	edPrivBytes, err := base64.StdEncoding.DecodeString(keys.Ed25519PrivateKey)
-	if err != nil {
-		log.Fatalf("Failed to decode ed25519 private key: %v", err)
+	if err != nil || len(edPrivBytes) != ed25519.PrivateKeySize {
+		log.Fatalf("Invalid ed25519 private key")
 	}
-	if len(edPrivBytes) != ed25519.PrivateKeySize {
-		log.Fatalf("Invalid ed25519 private key size")
-	}
-	edPriv := ed25519.PrivateKey(edPrivBytes)
+	sigEd25519 := ed25519.Sign(ed25519.PrivateKey(edPrivBytes), hash[:])
 
-	// 4. Generate the Classical Signature (Ed25519).
-	sigEd25519 := ed25519.Sign(edPriv, hash[:])
-
-	// 5. Decode the post-quantum ML-DSA-65 private key.
-	mldsaPrivBytes, err := base64.StdEncoding.DecodeString(keys.MLDSA65PrivateKey)
-	if err != nil {
-		log.Fatalf("Failed to decode mldsa65 private key: %v", err)
-	}
-	if len(mldsaPrivBytes) != mldsa65.PrivateKeySize {
-		log.Fatalf("Invalid mldsa65 private key size")
+	if keys.MLDSA87PrivateKey == "" && keys.MLDSA65PrivateKey == "" {
+		log.Fatalf("ABORTING: master keys file has no PQC signing key")
 	}
 
-	var mldsaPriv mldsa65.PrivateKey
-	mldsaPriv.Unpack((*[mldsa65.PrivateKeySize]byte)(mldsaPrivBytes))
-
-	// 6. Generate the Post-Quantum Signature (ML-DSA-65).
-	var sigMLDSA65 [mldsa65.SignatureSize]byte
-	if err := mldsa65.SignTo(&mldsaPriv, hash[:], nil, false, sigMLDSA65[:]); err != nil {
-		log.Fatalf("Failed to generate ML-DSA-65 signature: %v", err)
-	}
-
-	// 7. Package the final manifest artifact.
 	manifest := &BinaryManifest{
 		BinaryName:       binaryName,
 		Version:          *version,
 		BuildDate:        time.Now().UTC(),
 		SHA256Hash:       hashHex,
 		SignatureEd25519: base64.StdEncoding.EncodeToString(sigEd25519),
-		SignatureMLDSA65: base64.StdEncoding.EncodeToString(sigMLDSA65[:]),
+	}
+
+	if keys.MLDSA87PrivateKey != "" {
+		privBytes, err := base64.StdEncoding.DecodeString(keys.MLDSA87PrivateKey)
+		if err != nil || len(privBytes) != mldsa87.PrivateKeySize {
+			log.Fatalf("Invalid mldsa87 private key")
+		}
+		var priv mldsa87.PrivateKey
+		priv.Unpack((*[mldsa87.PrivateKeySize]byte)(privBytes))
+		var sig [mldsa87.SignatureSize]byte
+		if err := mldsa87.SignTo(&priv, hash[:], nil, false, sig[:]); err != nil {
+			log.Fatalf("Failed to sign binary with ML-DSA-87: %v", err)
+		}
+		manifest.PqcSigAlg = "ML-DSA-87"
+		manifest.SignatureMLDSA87 = base64.StdEncoding.EncodeToString(sig[:])
+	}
+
+	if keys.SLHDSAPrivateKey != "" {
+		slhAlg, slhSig, err := crypto.SignSLHDSABytes(keys.SLHDSAAlg, keys.SLHDSAPrivateKey, hash[:])
+		if err != nil {
+			log.Fatalf("Failed to sign binary with SLH-DSA: %v", err)
+		}
+		manifest.SLHDSAAlg = slhAlg
+		manifest.SignatureSLHDSA = slhSig
+	}
+
+	if keys.MLDSA65PrivateKey != "" {
+		mldsaPrivBytes, err := base64.StdEncoding.DecodeString(keys.MLDSA65PrivateKey)
+		if err != nil || len(mldsaPrivBytes) != mldsa65.PrivateKeySize {
+			log.Fatalf("Invalid mldsa65 private key")
+		}
+		var mldsaPriv mldsa65.PrivateKey
+		mldsaPriv.Unpack((*[mldsa65.PrivateKeySize]byte)(mldsaPrivBytes))
+		var sigMLDSA65 [mldsa65.SignatureSize]byte
+		if err := mldsa65.SignTo(&mldsaPriv, hash[:], nil, false, sigMLDSA65[:]); err != nil {
+			log.Fatalf("Failed to sign binary with ML-DSA-65: %v", err)
+		}
+		manifest.SignatureMLDSA65 = base64.StdEncoding.EncodeToString(sigMLDSA65[:])
+		if manifest.PqcSigAlg == "" {
+			manifest.PqcSigAlg = "ML-DSA-65"
+		}
 	}
 
 	outputFilename := filepath.Join(*outPath, fmt.Sprintf("%s.manifest.json", binaryName))
@@ -110,12 +131,14 @@ func main() {
 		log.Fatalf("Failed to serialize signed manifest: %v", err)
 	}
 
-	err = os.WriteFile(outputFilename, manifestData, 0644)
-	if err != nil {
+	if err := os.WriteFile(outputFilename, manifestData, 0644); err != nil {
 		log.Fatalf("Failed to write manifest file: %v", err)
 	}
 
 	absPath, _ := filepath.Abs(outputFilename)
-	fmt.Printf("[+] Success! Binary %s signed with Ed25519 & ML-DSA-65.\n", binaryName)
-	fmt.Printf("    Manifest saved to: %s\n", absPath)
+	fmt.Printf("[+] Success! Binary %s signed with Ed25519 + %s", binaryName, manifest.PqcSigAlg)
+	if manifest.SignatureSLHDSA != "" {
+		fmt.Printf(" + %s (cross-family)", manifest.SLHDSAAlg)
+	}
+	fmt.Printf(".\n    Manifest saved to: %s\n", absPath)
 }

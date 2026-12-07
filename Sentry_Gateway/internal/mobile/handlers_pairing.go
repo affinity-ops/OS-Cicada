@@ -16,7 +16,76 @@ import (
 	"log"
 	"net/http"
 	"time"
+
+	"github.com/asai/cicada/sentry/pkg/pqc"
 )
+
+// validatePairingPQCKeys validates optional/required PQC public keys supplied
+// during device pairing and returns the resolved routine signature algorithm
+// ("ML-DSA-87", "ML-DSA-65", or "" when PQC enforcement is disabled).
+func validatePairingPQCKeys(req *HandshakeRequest, enforcePQC bool) (string, error) {
+	if req.MlDsa87Pub != "" {
+		if err := pqc.ValidateSigPublicKey(pqc.AlgMLDSA87, req.MlDsa87Pub); err != nil {
+			return "", fmt.Errorf("invalid ml_dsa87_pub: %w", err)
+		}
+	}
+	if req.MlDsa65Pub != "" {
+		if err := pqc.ValidateSigPublicKey(pqc.AlgMLDSA65, req.MlDsa65Pub); err != nil {
+			return "", fmt.Errorf("invalid ml_dsa65_pub: %w", err)
+		}
+	}
+	if req.SlhDsaPub != "" {
+		slhAlg := req.SlhDsaAlg
+		if slhAlg == "" {
+			slhAlg = pqc.DefaultStepUpSigAlg
+		}
+		if err := pqc.ValidateSLHDSAPublicKey(slhAlg, req.SlhDsaPub); err != nil {
+			return "", fmt.Errorf("invalid slh_dsa_pub: %w", err)
+		}
+	}
+	if req.MlKem1024Pub != "" {
+		if err := pqc.ValidateKEMPublicKey(pqc.AlgMLKEM1024, req.MlKem1024Pub); err != nil {
+			return "", fmt.Errorf("invalid ml_kem1024_pub: %w", err)
+		}
+	}
+	if req.MlKem768Pub != "" {
+		if err := pqc.ValidateKEMPublicKey(pqc.AlgMLKEM768, req.MlKem768Pub); err != nil {
+			return "", fmt.Errorf("invalid ml_kem768_pub: %w", err)
+		}
+	}
+
+	resolvedAlg := ""
+	if req.MlDsa87Pub != "" {
+		resolvedAlg = pqc.AlgMLDSA87
+	} else if req.MlDsa65Pub != "" {
+		resolvedAlg = pqc.AlgMLDSA65
+	}
+
+	if req.PqcSigAlg != "" {
+		if req.PqcSigAlg != pqc.AlgMLDSA87 && req.PqcSigAlg != pqc.AlgMLDSA65 {
+			return "", fmt.Errorf("unsupported pqc_sig_alg %q", req.PqcSigAlg)
+		}
+		if req.PqcSigAlg == pqc.AlgMLDSA87 && req.MlDsa87Pub == "" {
+			return "", fmt.Errorf("pqc_sig_alg=ML-DSA-87 requires ml_dsa87_pub")
+		}
+		if req.PqcSigAlg == pqc.AlgMLDSA65 && req.MlDsa65Pub == "" {
+			return "", fmt.Errorf("pqc_sig_alg=ML-DSA-65 requires ml_dsa65_pub")
+		}
+		resolvedAlg = req.PqcSigAlg
+	}
+
+	if resolvedAlg != "" {
+		if err := pqc.ValidateSigAlgAllowed(resolvedAlg); err != nil {
+			return "", err
+		}
+		return resolvedAlg, nil
+	}
+
+	if enforcePQC {
+		return "", fmt.Errorf("post-quantum public key required (ml_dsa87_pub) — classical-only pairing rejected under fail-closed PQC enforcement")
+	}
+	return "", nil
+}
 
 func HandleHandshake(w http.ResponseWriter, r *http.Request) {
 	// Read raw body for debugging
@@ -39,13 +108,21 @@ func HandleHandshake(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Debug: log PQC key lengths and diagnostic info from the app
-	log.Printf("[MOBILE] Handshake received: ed25519=%d chars, x25519=%d chars, ml_dsa65=%d chars, ml_kem768=%d chars, pqc_diag=%q",
-		len(req.Ed25519Pub), len(req.X25519Pub), len(req.MlDsa65Pub), len(req.MlKem768Pub), req.PqcDiag)
+	log.Printf("[MOBILE] Handshake received: ed25519=%d, x25519=%d, pqc_sig_alg=%q, ml_dsa87=%d, slh_dsa=%d, ml_kem1024=%d, ml_dsa65=%d, ml_kem768=%d, pqc_diag=%q",
+		len(req.Ed25519Pub), len(req.X25519Pub), req.PqcSigAlg, len(req.MlDsa87Pub), len(req.SlhDsaPub), len(req.MlKem1024Pub), len(req.MlDsa65Pub), len(req.MlKem768Pub), req.PqcDiag)
 
 	// ── Validate required fields ──────────────────────────────────────────
 	if req.Ed25519Pub == "" || req.X25519Pub == "" ||
 		req.Nonce == "" || req.ChallengeSignature == "" {
 		writeError(w, "missing required fields: ed25519_pub, x25519_pub, nonce, challenge_signature", http.StatusBadRequest)
+		return
+	}
+
+	// ── Validate PQC public keys & fail-closed PQC policy ─────────────────
+	resolvedPqcSigAlg, pqcErr := validatePairingPQCKeys(&req, pqc.EnforcePQC())
+	if pqcErr != nil {
+		log.Printf("[MOBILE][PQC] Handshake rejected: %v", pqcErr)
+		writeError(w, pqcErr.Error(), http.StatusBadRequest)
 		return
 	}
 
@@ -135,24 +212,29 @@ func HandleHandshake(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// ── Insert the new device record ──────────────────────────────────────
-	// Store both classical (Ed25519, X25519) and post-quantum (ML-DSA-65,
-	// ML-KEM-768) public keys. The PQC keys are optional during rollout
-	// (omitempty in HandshakeRequest) — they'll be empty strings if the
-	// app hasn't implemented PQC signing yet. The ml_dsa65_pub column is
-	// read by HandleBatchDecisions to verify hybrid PQC signatures.
+	// Store classical (Ed25519, X25519) and crypto-agile post-quantum public
+	// keys (ML-DSA-87, SLH-DSA, ML-KEM-1024) alongside legacy ML-DSA-65 and
+	// ML-KEM-768 columns for backward compatibility.
 	now := time.Now().UTC()
 	_, err = DB.Exec(ctx,
 		`INSERT INTO mobile_devices
-			(tenant_id, ed25519_pub, x25519_pub, ml_dsa65_pub, ml_kem768_pub,
+			(tenant_id, ed25519_pub, x25519_pub,
+			 pqc_sig_alg, ml_dsa87_pub, slh_dsa_pub, ml_kem1024_pub,
+			 ml_dsa65_pub, ml_kem768_pub,
 			 status, paired_at, last_heartbeat_at, created_at, updated_at)
-		 VALUES ($1, $2, $3, $4, $5, 'active', $6, $6, $6, $6)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active', $10, $10, $10, $10)
 		 ON CONFLICT (ed25519_pub) DO UPDATE SET
+			pqc_sig_alg = EXCLUDED.pqc_sig_alg,
+			ml_dsa87_pub = EXCLUDED.ml_dsa87_pub,
+			slh_dsa_pub = EXCLUDED.slh_dsa_pub,
+			ml_kem1024_pub = EXCLUDED.ml_kem1024_pub,
 			ml_dsa65_pub = EXCLUDED.ml_dsa65_pub,
 			ml_kem768_pub = EXCLUDED.ml_kem768_pub,
 			status = 'active',
 			paired_at = EXCLUDED.paired_at,
 			updated_at = EXCLUDED.updated_at`,
 		tenantID, req.Ed25519Pub, req.X25519Pub,
+		resolvedPqcSigAlg, req.MlDsa87Pub, req.SlhDsaPub, req.MlKem1024Pub,
 		req.MlDsa65Pub, req.MlKem768Pub, now,
 	)
 	if err != nil {

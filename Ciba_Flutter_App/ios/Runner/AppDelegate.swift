@@ -16,8 +16,8 @@
 ///   .biometryCurrentSet access control — the private key can only be
 ///   used after a successful Face ID / Touch ID scan. No software bypass.
 ///
-/// Post-Quantum — ML-DSA-65 / ML-KEM-768 via liboqs:
-///   Native C bridge to liboqs for post-quantum signatures and KEM.
+/// Post-Quantum — ML-DSA-87 / ML-DSA-65 / SLH-DSA-SHA2-128f / ML-KEM-1024 / ML-KEM-768 via liboqs:
+///   Native C bridge to liboqs for crypto-agile post-quantum signatures and KEM.
 ///
 /// These channels are invoked by DeviceSecurityService.dart,
 /// BiometricService.dart, and KeystoreService.dart on the Flutter side.
@@ -103,7 +103,7 @@ import Security
             }
         }
 
-        // ── Post-Quantum: ML-DSA-65 / ML-KEM-768 channel ──────────────────
+        // ── Post-Quantum: ML-DSA-87 / ML-DSA-65 / SLH-DSA / ML-KEM-1024 / ML-KEM-768 ──
         let pqChannel = FlutterMethodChannel(
             name: "com.cicada.aegis/post_quantum",
             binaryMessenger: controller.binaryMessenger
@@ -112,9 +112,8 @@ import Security
             switch call.method {
             case "isAvailable":
                 // liboqs is statically linked into the iOS Runner via OqsBridge.c.
-                // Matching Android MainActivity.kt's "isAvailable" probe so
-                // MlDsaService.init() detects native PQC availability on iOS.
                 result(true)
+            // ── ML-DSA-65 (legacy backward compatibility) ──────────────────
             case "signMlDsa65":
                 guard let args = call.arguments as? [String: Any],
                       let message = (args["message"] as? FlutterStandardTypedData)?.data,
@@ -123,9 +122,85 @@ import Security
                                         message: "message and secret_key required", details: nil))
                     return
                 }
-                self.signMlDsa65(message: message, secretKey: secretKey, result: result)
+                self.handleOqsSign(algName: "ML-DSA-65", result: result) {
+                    oqs_ml_dsa65_sign([UInt8](message), message.count, [UInt8](secretKey), secretKey.count)
+                }
+            case "verifyMlDsa65":
+                guard let args = call.arguments as? [String: Any],
+                      let message = (args["message"] as? FlutterStandardTypedData)?.data,
+                      let signature = (args["signature"] as? FlutterStandardTypedData)?.data,
+                      let publicKey = (args["public_key"] as? FlutterStandardTypedData)?.data else {
+                    result(FlutterError(code: "INVALID_ARGS",
+                                        message: "message, signature, and public_key required", details: nil))
+                    return
+                }
+                let valid = oqs_ml_dsa65_verify(
+                    [UInt8](message), message.count,
+                    [UInt8](signature), signature.count,
+                    [UInt8](publicKey), publicKey.count
+                )
+                result(valid == 1)
             case "generateMlDsa65KeyPair":
-                self.generateMlDsa65KeyPair(result: result)
+                self.handleOqsKeygen(algName: "ML-DSA-65", result: result) { oqs_ml_dsa65_keygen() }
+            // ── ML-DSA-87 (default routine signature) ──────────────────────
+            case "signMlDsa87":
+                guard let args = call.arguments as? [String: Any],
+                      let message = (args["message"] as? FlutterStandardTypedData)?.data,
+                      let secretKey = (args["secret_key"] as? FlutterStandardTypedData)?.data else {
+                    result(FlutterError(code: "INVALID_ARGS",
+                                        message: "message and secret_key required", details: nil))
+                    return
+                }
+                self.handleOqsSign(algName: "ML-DSA-87", result: result) {
+                    oqs_ml_dsa87_sign([UInt8](message), message.count, [UInt8](secretKey), secretKey.count)
+                }
+            case "verifyMlDsa87":
+                guard let args = call.arguments as? [String: Any],
+                      let message = (args["message"] as? FlutterStandardTypedData)?.data,
+                      let signature = (args["signature"] as? FlutterStandardTypedData)?.data,
+                      let publicKey = (args["public_key"] as? FlutterStandardTypedData)?.data else {
+                    result(FlutterError(code: "INVALID_ARGS",
+                                        message: "message, signature, and public_key required", details: nil))
+                    return
+                }
+                let valid = oqs_ml_dsa87_verify(
+                    [UInt8](message), message.count,
+                    [UInt8](signature), signature.count,
+                    [UInt8](publicKey), publicKey.count
+                )
+                result(valid == 1)
+            case "generateMlDsa87KeyPair":
+                self.handleOqsKeygen(algName: "ML-DSA-87", result: result) { oqs_ml_dsa87_keygen() }
+            // ── SLH-DSA-SHA2-128f (cross-family FIPS 205 step-up) ──────────
+            case "signSlhDsaSha2128f":
+                guard let args = call.arguments as? [String: Any],
+                      let message = (args["message"] as? FlutterStandardTypedData)?.data,
+                      let secretKey = (args["secret_key"] as? FlutterStandardTypedData)?.data else {
+                    result(FlutterError(code: "INVALID_ARGS",
+                                        message: "message and secret_key required", details: nil))
+                    return
+                }
+                self.handleOqsSign(algName: "SLH-DSA-SHA2-128f", result: result) {
+                    oqs_slh_dsa_sha2_128f_sign([UInt8](message), message.count, [UInt8](secretKey), secretKey.count)
+                }
+            case "verifySlhDsaSha2128f":
+                guard let args = call.arguments as? [String: Any],
+                      let message = (args["message"] as? FlutterStandardTypedData)?.data,
+                      let signature = (args["signature"] as? FlutterStandardTypedData)?.data,
+                      let publicKey = (args["public_key"] as? FlutterStandardTypedData)?.data else {
+                    result(FlutterError(code: "INVALID_ARGS",
+                                        message: "message, signature, and public_key required", details: nil))
+                    return
+                }
+                let valid = oqs_slh_dsa_sha2_128f_verify(
+                    [UInt8](message), message.count,
+                    [UInt8](signature), signature.count,
+                    [UInt8](publicKey), publicKey.count
+                )
+                result(valid == 1)
+            case "generateSlhDsaSha2128fKeyPair":
+                self.handleOqsKeygen(algName: "SLH-DSA-SHA2-128f", result: result) { oqs_slh_dsa_sha2_128f_keygen() }
+            // ── ML-KEM-768 (legacy backward compatibility) ─────────────────
             case "encapsulateMlKem768":
                 guard let args = call.arguments as? [String: Any],
                       let publicKey = (args["public_key"] as? FlutterStandardTypedData)?.data else {
@@ -133,9 +208,46 @@ import Security
                                         message: "public_key required", details: nil))
                     return
                 }
-                self.encapsulateMlKem768(publicKey: publicKey, result: result)
+                self.handleOqsEncaps(algName: "ML-KEM-768", result: result) {
+                    oqs_ml_kem768_encaps([UInt8](publicKey), publicKey.count)
+                }
+            case "decapsulateMlKem768":
+                guard let args = call.arguments as? [String: Any],
+                      let ciphertext = (args["ciphertext"] as? FlutterStandardTypedData)?.data,
+                      let secretKey = (args["secret_key"] as? FlutterStandardTypedData)?.data else {
+                    result(FlutterError(code: "INVALID_ARGS",
+                                        message: "ciphertext and secret_key required", details: nil))
+                    return
+                }
+                self.handleOqsDecaps(algName: "ML-KEM-768", result: result) {
+                    oqs_ml_kem768_decaps([UInt8](ciphertext), ciphertext.count, [UInt8](secretKey), secretKey.count)
+                }
             case "generateMlKem768KeyPair":
-                self.generateMlKem768KeyPair(result: result)
+                self.handleOqsKeygen(algName: "ML-KEM-768", result: result) { oqs_ml_kem768_keygen() }
+            // ── ML-KEM-1024 (default KEM) ──────────────────────────────────
+            case "encapsulateMlKem1024":
+                guard let args = call.arguments as? [String: Any],
+                      let publicKey = (args["public_key"] as? FlutterStandardTypedData)?.data else {
+                    result(FlutterError(code: "INVALID_ARGS",
+                                        message: "public_key required", details: nil))
+                    return
+                }
+                self.handleOqsEncaps(algName: "ML-KEM-1024", result: result) {
+                    oqs_ml_kem1024_encaps([UInt8](publicKey), publicKey.count)
+                }
+            case "decapsulateMlKem1024":
+                guard let args = call.arguments as? [String: Any],
+                      let ciphertext = (args["ciphertext"] as? FlutterStandardTypedData)?.data,
+                      let secretKey = (args["secret_key"] as? FlutterStandardTypedData)?.data else {
+                    result(FlutterError(code: "INVALID_ARGS",
+                                        message: "ciphertext and secret_key required", details: nil))
+                    return
+                }
+                self.handleOqsDecaps(algName: "ML-KEM-1024", result: result) {
+                    oqs_ml_kem1024_decaps([UInt8](ciphertext), ciphertext.count, [UInt8](secretKey), secretKey.count)
+                }
+            case "generateMlKem1024KeyPair":
+                self.handleOqsKeygen(algName: "ML-KEM-1024", result: result) { oqs_ml_kem1024_keygen() }
             default:
                 result(FlutterMethodNotImplemented)
             }
@@ -421,47 +533,33 @@ import Security
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Post-Quantum Cryptography — ML-DSA-65 / ML-KEM-768 via liboqs
+    // Post-Quantum Cryptography — Crypto-Agile liboqs Bridge
     // ─────────────────────────────────────────────────────────────────────────
     //
-    // These methods call into liboqs (Open Quantum Safe) compiled as a
-    // static library (.a) and linked via the Xcode project.
-    //
-    // Build instructions for liboqs iOS:
-    //   1. Clone: git clone https://github.com/open-quantum-safe/liboqs.git
-    //   2. Configure: cmake -DCMAKE_OSX_ARCHITECTURES=arm64 \
-    //                       -DCMAKE_SYSTEM_NAME=iOS \
-    //                       -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
-    //                       -DOQS_ENABLE_SIG_ML_DSA=ON \
-    //                       -DOQS_ENABLE_KEM_ML_KEM=ON ..
-    //   3. Build: cmake --build . --parallel
-    //   4. Copy liboqs.a to ios/Runner/liboqs/
-    //   5. Add to Xcode project: Link Binary With Libraries → liboqs.a
-    //   6. Add Header Search Path: ios/Runner/liboqs/include
-    //
-    // The C bridge functions are declared in OqsBridge.h and implemented
-    // in OqsBridge.c (added to the Xcode project).
+    // Supports ML-DSA-87, ML-DSA-65, SLH-DSA-SHA2-128f, ML-KEM-1024, ML-KEM-768
+    // via OqsBridge.h / OqsBridge.c linked against liboqs.a.
 
-    private func signMlDsa65(message: Data, secretKey: Data, result: @escaping FlutterResult) {
-        // Call into the C bridge for ML-DSA-65 signing.
-        // If liboqs is not linked, this will fail at compile time (not runtime).
-        let signature = oqs_ml_dsa65_sign(
-            [UInt8](message), message.count,
-            [UInt8](secretKey), secretKey.count
-        )
-        if let sig = signature {
+    private func handleOqsSign(
+        algName: String,
+        result: @escaping FlutterResult,
+        block: () -> UnsafeMutablePointer<OqsBuffer>?
+    ) {
+        if let sig = block() {
             let sigData = Data(bytes: sig.pointee.data, count: sig.pointee.length)
             oqs_free_buffer(sig)
             result(FlutterStandardTypedData(bytes: sigData))
         } else {
             result(FlutterError(code: "PQ_SIGN_ERROR",
-                                message: "ML-DSA-65 signing failed", details: nil))
+                                message: "\(algName) signing failed", details: nil))
         }
     }
 
-    private func generateMlDsa65KeyPair(result: @escaping FlutterResult) {
-        let keys = oqs_ml_dsa65_keygen()
-        if let k = keys {
+    private func handleOqsKeygen(
+        algName: String,
+        result: @escaping FlutterResult,
+        block: () -> UnsafeMutablePointer<OqsKeyPair>?
+    ) {
+        if let k = block() {
             let pubData = Data(bytes: k.pointee.public_key, count: k.pointee.public_key_length)
             let secData = Data(bytes: k.pointee.secret_key, count: k.pointee.secret_key_length)
             oqs_free_keypair(k)
@@ -471,15 +569,16 @@ import Security
             ] as [String: Any])
         } else {
             result(FlutterError(code: "PQ_KEYGEN_ERROR",
-                                message: "ML-DSA-65 keygen failed", details: nil))
+                                message: "\(algName) keygen failed", details: nil))
         }
     }
 
-    private func encapsulateMlKem768(publicKey: Data, result: @escaping FlutterResult) {
-        let encaps = oqs_ml_kem768_encaps(
-            [UInt8](publicKey), publicKey.count
-        )
-        if let e = encaps {
+    private func handleOqsEncaps(
+        algName: String,
+        result: @escaping FlutterResult,
+        block: () -> UnsafeMutablePointer<OqsEncapsResult>?
+    ) {
+        if let e = block() {
             let ctData = Data(bytes: e.pointee.ciphertext, count: e.pointee.ciphertext_length)
             let ssData = Data(bytes: e.pointee.shared_secret, count: e.pointee.shared_secret_length)
             oqs_free_encaps(e)
@@ -489,23 +588,22 @@ import Security
             ] as [String: Any])
         } else {
             result(FlutterError(code: "PQ_ENCAPS_ERROR",
-                                message: "ML-KEM-768 encapsulation failed", details: nil))
+                                message: "\(algName) encapsulation failed", details: nil))
         }
     }
 
-    private func generateMlKem768KeyPair(result: @escaping FlutterResult) {
-        let keys = oqs_ml_kem768_keygen()
-        if let k = keys {
-            let pubData = Data(bytes: k.pointee.public_key, count: k.pointee.public_key_length)
-            let secData = Data(bytes: k.pointee.secret_key, count: k.pointee.secret_key_length)
-            oqs_free_keypair(k)
-            result([
-                "public_key": FlutterStandardTypedData(bytes: pubData),
-                "secret_key": FlutterStandardTypedData(bytes: secData),
-            ] as [String: Any])
+    private func handleOqsDecaps(
+        algName: String,
+        result: @escaping FlutterResult,
+        block: () -> UnsafeMutablePointer<OqsBuffer>?
+    ) {
+        if let ss = block() {
+            let ssData = Data(bytes: ss.pointee.data, count: ss.pointee.length)
+            oqs_free_buffer(ss)
+            result(FlutterStandardTypedData(bytes: ssData))
         } else {
-            result(FlutterError(code: "PQ_KEYGEN_ERROR",
-                                message: "ML-KEM-768 keygen failed", details: nil))
+            result(FlutterError(code: "PQ_DECAPS_ERROR",
+                                message: "\(algName) decapsulation failed", details: nil))
         }
     }
 }

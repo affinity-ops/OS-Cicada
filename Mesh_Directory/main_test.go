@@ -556,3 +556,65 @@ func TestHeartbeatRequiresRegisteredNode(t *testing.T) {
 		t.Fatalf("missing node id: expected 400, got %d", rr.Code)
 	}
 }
+
+func TestCryptoAgilePQCNodeRegistrationAndDiscovery(t *testing.T) {
+	srv := newAuthServer("pqc-secret", false)
+	mux := srv.routes()
+	hdr := map[string]string{"X-Gateway-Secret": "pqc-secret"}
+
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	ml87Pub := base64.StdEncoding.EncodeToString(make([]byte, mlDsa87PubLen))
+	slhPub := base64.StdEncoding.EncodeToString(make([]byte, slhDsa128PubLen))
+
+	body, _ := json.Marshal(RegisterRequest{
+		NodeID:      "sentry-pqc87-01",
+		TenantID:    "tenant-pqc",
+		Endpoint:    "https://sentry87.internal:8080",
+		Ed25519Pub:  b64Pub(pub),
+		PqcSigAlg:   "ML-DSA-87",
+		MlDsa87Pub:  ml87Pub,
+		SlhDsaPub:   slhPub,
+		LicenseTier: "enterprise",
+		Version:     "1.1.0",
+		MeshEnabled: true,
+	})
+	if rr := doMux(mux, "POST", "/v1/mesh/register", body, hdr); rr.Code != http.StatusOK {
+		t.Fatalf("valid ML-DSA-87 registration: expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// Malformed ML-DSA-87 length must be rejected (400)
+	badBody, _ := json.Marshal(RegisterRequest{
+		NodeID:      "sentry-pqc87-bad",
+		TenantID:    "tenant-pqc",
+		Endpoint:    "https://sentry87.internal:8080",
+		Ed25519Pub:  b64Pub(pub),
+		MlDsa87Pub:  base64.StdEncoding.EncodeToString([]byte("short")),
+		LicenseTier: "enterprise",
+	})
+	if rr := doMux(mux, "POST", "/v1/mesh/register", badBody, hdr); rr.Code != http.StatusBadRequest {
+		t.Fatalf("short ml_dsa87_pub: expected 400, got %d", rr.Code)
+	}
+
+	// Peer discovery returns ML-DSA-87 + SLH-DSA fields
+	rr := doMux(mux, "GET", "/v1/mesh/peers", nil, map[string]string{
+		"X-Gateway-Secret": "pqc-secret",
+		"X-Gateway-ID":     "other-node",
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /v1/mesh/peers: expected 200, got %d", rr.Code)
+	}
+	var resp struct {
+		Peers []struct {
+			NodeID     string `json:"node_id"`
+			PqcSigAlg  string `json:"pqc_sig_alg"`
+			MlDsa87Pub string `json:"ml_dsa87_pub"`
+			SlhDsaPub  string `json:"slh_dsa_pub"`
+		} `json:"peers"`
+	}
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode peers: %v", err)
+	}
+	if len(resp.Peers) != 1 || resp.Peers[0].PqcSigAlg != "ML-DSA-87" || resp.Peers[0].MlDsa87Pub != ml87Pub || resp.Peers[0].SlhDsaPub != slhPub {
+		t.Fatalf("unexpected peer discovery output: %+v", resp.Peers)
+	}
+}

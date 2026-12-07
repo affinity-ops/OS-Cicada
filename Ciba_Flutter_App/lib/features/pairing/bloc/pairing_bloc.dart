@@ -122,9 +122,17 @@ class PairingBloc extends Cubit<PairingState> {
     // Purge X25519 key material
     await secureStorage.delete(AppConstants.keyX25519Seed);
     await secureStorage.delete(AppConstants.keyX25519Public);
-    // Purge ML-DSA-65 key material (PQC signing)
-    await secureStorage.delete('aegis_ml_dsa65_secret');
-    await secureStorage.delete('aegis_ml_dsa65_public');
+    // Purge PQC key material (ML-DSA-87, SLH-DSA, ML-KEM-1024, and legacy ML-DSA-65 / ML-KEM-768)
+    await secureStorage.delete(MlDsaService.keyMlDsa87Secret);
+    await secureStorage.delete(MlDsaService.keyMlDsa87Public);
+    await secureStorage.delete(MlDsaService.keyMlDsa65Secret);
+    await secureStorage.delete(MlDsaService.keyMlDsa65Public);
+    await secureStorage.delete(MlDsaService.keySlhDsaSecret);
+    await secureStorage.delete(MlDsaService.keySlhDsaPublic);
+    await secureStorage.delete(MlDsaService.keyMlKem1024Secret);
+    await secureStorage.delete(MlDsaService.keyMlKem1024Public);
+    await secureStorage.delete(MlDsaService.keyMlKem768Secret);
+    await secureStorage.delete(MlDsaService.keyMlKem768Public);
   }
 
   /// Parse, validate, pin-check, and verify a structured signed JSON QR payload.
@@ -345,10 +353,13 @@ class PairingBloc extends Cubit<PairingState> {
 
       final ed25519Pub = await ed25519Service.getPublicKeyBase64();
       final x25519Pub = await x25519Service.getPublicKeyBase64();
-      final mlDsaPub = mlDsaService.isAvailable
-          ? mlDsaService.getPublicKeyBase64()
-          : '';
-      debugPrint('[PAIR] mlDsaPub length: ${mlDsaPub.length}');
+      final pqcSigAlg = mlDsaService.isAvailable ? mlDsaService.activeSigAlg : '';
+      final mlDsa87Pub = mlDsaService.getMlDsa87PublicKeyBase64();
+      final mlDsa65Pub = mlDsaService.getMlDsa65PublicKeyBase64();
+      final slhDsaPub = mlDsaService.getSlhDsaPublicKeyBase64();
+      final mlKem1024Pub = mlDsaService.getMlKem1024PublicKeyBase64();
+      final mlKem768Pub = mlDsaService.getMlKem768PublicKeyBase64();
+      debugPrint('[PAIR] PQC pubkeys: alg=$pqcSigAlg, mldsa87=${mlDsa87Pub.length}, slhdsa=${slhDsaPub.length}, mlkem1024=${mlKem1024Pub.length}');
 
       // ── Sign the nonce ─────────────────────────────────────────────────
       emit(PairingProcessing('Signing challenge nonce...'));
@@ -356,14 +367,21 @@ class PairingBloc extends Cubit<PairingState> {
 
       // ── Send handshake to gateway ──────────────────────────────────────
       emit(PairingProcessing('Authenticating with gateway...'));
-      final pqcDiag = 'native=${mlDsaService.isNativeAvailable},avail=${mlDsaService.isAvailable},pubLen=${mlDsaPub.length}';
+      final pqcDiag =
+          'native=${mlDsaService.isNativeAvailable},avail=${mlDsaService.isAvailable},'
+          'alg=$pqcSigAlg,ml87=${mlDsa87Pub.length},slh=${slhDsaPub.length},kem1024=${mlKem1024Pub.length}';
       final response = await client.post(
         AppConstants.handshakeEndpoint,
         data: {
           'ed25519_pub': ed25519Pub,
           'x25519_pub': x25519Pub,
-          'ml_dsa65_pub': mlDsaPub,
-          'ml_kem768_pub': '',
+          'pqc_sig_alg': pqcSigAlg,
+          'ml_dsa87_pub': mlDsa87Pub,
+          'slh_dsa_pub': slhDsaPub,
+          'slh_dsa_alg': slhDsaPub.isNotEmpty ? MlDsaService.algSlhDsaSha2128f : '',
+          'ml_kem1024_pub': mlKem1024Pub,
+          'ml_dsa65_pub': mlDsa65Pub,
+          'ml_kem768_pub': mlKem768Pub,
           'nonce': challenge.nonce,
           'challenge_signature': signature,
           'pqc_diag': pqcDiag,

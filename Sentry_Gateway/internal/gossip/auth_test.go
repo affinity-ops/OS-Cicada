@@ -84,3 +84,37 @@ func TestAuthenticateBatch(t *testing.T) {
 		t.Fatal("tampered payload accepted")
 	}
 }
+
+func TestAuthenticateBatch_MLDSA87(t *testing.T) {
+	payload := []byte("tenant|agent-87|QUARANTINED|456|node-87\n")
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub87, priv87, err := pqc.GenerateMLDSA87Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := &PeerIdentity{
+		NodeID:     "node-87",
+		Ed25519Pub: base64.StdEncoding.EncodeToString(pub),
+		PqcSigAlg:  pqc.AlgMLDSA87,
+		MlDsa87Pub: pub87,
+	}
+	reg := NewPeerRegistry()
+	reg.Register(peer)
+
+	edSig, alg, sig87 := SignBatchAgile(payload, priv, pqc.AlgMLDSA87, priv87)
+	mode, err := AuthenticateBatch(payload, BatchAuth{
+		NodeID:     "node-87",
+		EdSig:      edSig,
+		PqcSigAlg:  alg,
+		MLDSA87Sig: sig87,
+	}, reg, "", false)
+	if err != nil {
+		t.Fatalf("expected ML-DSA-87 batch to authenticate: %v", err)
+	}
+	if mode != "ed25519+ml-dsa-87" {
+		t.Fatalf("expected mode ed25519+ml-dsa-87, got %q", mode)
+	}
+}

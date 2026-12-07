@@ -187,3 +187,90 @@ func TestPushTokenAndQuorum_RequireDevicePoPOrOperatorAuth(t *testing.T) {
 		t.Fatalf("expected 503 (past auth, nil DB) for operator quorum query, got %d: %s", rr5.Code, rr5.Body.String())
 	}
 }
+
+func TestAgileDecisionSignature_MLDSA87AndCrossFamilyStepUp(t *testing.T) {
+	pub87, priv87, err := pqc.GenerateMLDSA87Keypair()
+	if err != nil {
+		t.Fatalf("GenerateMLDSA87Keypair: %v", err)
+	}
+	slhPub, slhPriv, err := pqc.GenerateSLHDSAKeypair(pqc.AlgSLHDSASHA2128f)
+	if err != nil {
+		t.Fatalf("GenerateSLHDSAKeypair: %v", err)
+	}
+
+	payload := "7:hold-87\n7:APPROVE\n7:nonce-1\n20:2026-12-06T00:00:00Z\n6:hash01"
+	sig87, err := pqc.SignMLDSA87(priv87, []byte(payload))
+	if err != nil {
+		t.Fatalf("SignMLDSA87: %v", err)
+	}
+	sigSLH, err := pqc.SignSLHDSA(pqc.AlgSLHDSASHA2128f, slhPriv, []byte(payload))
+	if err != nil {
+		t.Fatalf("SignSLHDSA: %v", err)
+	}
+
+	keys := DevicePQCKeys{
+		PqcSigAlg:  pqc.AlgMLDSA87,
+		MlDsa87Pub: pub87,
+		SlhDsaPub:  slhPub,
+	}
+
+	// Routine ML-DSA-87 passes
+	if err := verifyAgileDecisionSignature(payload, keys, BatchDecision{
+		PqcSigAlg:        pqc.AlgMLDSA87,
+		SignatureMlDsa87: sig87,
+	}, false, true); err != nil {
+		t.Fatalf("expected valid ML-DSA-87 signature to pass: %v", err)
+	}
+
+	// Cross-family step-up passes when both ML-DSA-87 and SLH-DSA-SHA2-128f verify
+	if err := verifyAgileDecisionSignature(payload, keys, BatchDecision{
+		PqcSigAlg:        pqc.AlgMLDSA87,
+		SignatureMlDsa87: sig87,
+		SignatureSlhDsa:  sigSLH,
+		SlhDsaAlg:        pqc.AlgSLHDSASHA2128f,
+	}, true, true); err != nil {
+		t.Fatalf("expected valid cross-family step-up to pass: %v", err)
+	}
+
+	// Tampered SLH-DSA fails even with valid ML-DSA-87
+	badSLH, _ := pqc.SignSLHDSA(pqc.AlgSLHDSASHA2128f, slhPriv, []byte("other"))
+	if err := verifyAgileDecisionSignature(payload, keys, BatchDecision{
+		PqcSigAlg:        pqc.AlgMLDSA87,
+		SignatureMlDsa87: sig87,
+		SignatureSlhDsa:  badSLH,
+	}, true, true); err == nil {
+		t.Fatal("expected rejection when SLH-DSA step-up fails")
+	}
+
+	// Tampered ML-DSA-87 fails even with valid SLH-DSA
+	bad87, _ := pqc.SignMLDSA87(priv87, []byte("other"))
+	if err := verifyAgileDecisionSignature(payload, keys, BatchDecision{
+		PqcSigAlg:        pqc.AlgMLDSA87,
+		SignatureMlDsa87: bad87,
+		SignatureSlhDsa:  sigSLH,
+	}, true, true); err == nil {
+		t.Fatal("expected rejection when ML-DSA-87 fails")
+	}
+
+	// Classical-only rejected under fail-closed default
+	t.Setenv("CICADA_ENFORCE_PQC", "")
+	t.Setenv("CICADA_DEV_MODE", "")
+	if err := verifyAgileDecisionSignature(payload, DevicePQCKeys{}, BatchDecision{}, false, pqc.EnforcePQC()); err == nil {
+		t.Fatal("expected fail-closed rejection of classical-only decision")
+	}
+
+	// Pairing validation
+	kem1024Pub, _, _ := pqc.GenerateMLKEM1024Keypair()
+	alg, err := validatePairingPQCKeys(&HandshakeRequest{
+		PqcSigAlg:    pqc.AlgMLDSA87,
+		MlDsa87Pub:   pub87,
+		SlhDsaPub:    slhPub,
+		MlKem1024Pub: kem1024Pub,
+	}, true)
+	if err != nil || alg != pqc.AlgMLDSA87 {
+		t.Fatalf("expected valid ML-DSA-87 pairing, got alg=%q err=%v", alg, err)
+	}
+	if _, err := validatePairingPQCKeys(&HandshakeRequest{}, true); err == nil {
+		t.Fatal("expected fail-closed rejection of classical-only pairing")
+	}
+}

@@ -1,12 +1,12 @@
 # The Matthews Enforcement Framework: A Prospective, Path-Dependent Architecture for Runtime AI Agent Governance
 
-**Author:** Patrick Matthews (Affinity Ops / Affinity Smart AI — `info@affinitysmartai.co.uk`)  
+**Author:** Patrick Matthews (ASAI / Affinity Ops, UK — `info@affinitysmartai.co.uk`)  
 **Originally Published:** 4 June 2026 (Conceptual 10-Layer Specification)  
-**Updated for Open-Source Release (`v1.0.4`):** 8 November 2026
+**Updated for Open-Source Release:** See [`docs/PATH_DEPENDENT_ARCHITECTURE_v3.md`](./PATH_DEPENDENT_ARCHITECTURE_v3.md) ([Zenodo v3.1](https://doi.org/10.5281/zenodo.24053801)) and [`RELEASE_SCOPE.md`](../RELEASE_SCOPE.md)
 
 > [!IMPORTANT]
-> **Relationship to the Version 3 Architecture Paper & `RELEASE_SCOPE.md`:**
-> This document preserves the foundational **10-Layer Conceptual Specification** of the Matthews Enforcement Framework (MEF) originally formulated in June 2026. For the complete, code-verified open-source reference implementation (`v1.0.4`), see **[`docs/PATH_DEPENDENT_ARCHITECTURE_v3.md`](./PATH_DEPENDENT_ARCHITECTURE_v3.md)** and **[`RELEASE_SCOPE.md`](../RELEASE_SCOPE.md)**, which map these 10 conceptual layers 1-for-1 onto the **15-Stage Gateway Request Lifecycle** (`cmd/sentry/main.go`) and the **9-Layer Deterministic Admission Pipeline** (`internal/pipeline/pipeline.go`).
+> **Relationship to the Version 3.1/3.2 Architecture Paper & `RELEASE_SCOPE.md`:**
+> This document preserves the foundational **10-Layer Conceptual Specification** of the Matthews Enforcement Framework (MEF) originally formulated in June 2026. For the code-verified open-source reference implementation, explicit non-goals, and implemented-vs.-design-only boundaries, see **[`docs/PATH_DEPENDENT_ARCHITECTURE_v3.md`](./PATH_DEPENDENT_ARCHITECTURE_v3.md)** ([Zenodo v3.1](https://doi.org/10.5281/zenodo.24053801) / [SSRN](https://doi.org/10.2139/ssrn.6898119)) and **[`RELEASE_SCOPE.md`](../RELEASE_SCOPE.md)**, which map these 10 conceptual layers onto the **15-Stage Gateway Request Lifecycle** (`cmd/sentry/main.go`) and the **9-Layer Admission Pipeline** (`internal/pipeline/pipeline.go`).
 
 ---
 
@@ -79,7 +79,7 @@ This pipeline architecture reflects a foundational design principle: that no sin
 
 ### Layers 1–3: Structural Defence Perimeter
 
-**Layer 1: Structural Injection Scanning.** Prompt injection represents one of the most consequential attack vectors in autonomous agent systems, as extensively documented in the OWASP Top 10 for Large Language Model Applications. MEF Layer 1 implements a multi-pattern structural injection scanner that evaluates all inputs — whether originating from users, external APIs, retrieved documents, or inter-agent messages — against a curated and continuously updated signature library. Critically, this layer operates prior to any LLM inference, ensuring that injection payloads cannot influence the agent's reasoning process even in principle.
+**Layer 1: Structural Injection Scanning.** Prompt injection is a primary attack vector in autonomous agent systems. MEF Layer 1 implements a pattern-based structural injection scanner that evaluates incoming payloads against regex rules and hidden HTML/CSS DOM checks prior to forwarding. Because static pattern matching can be bypassed by adaptive rephrasing, Layer 1 is positioned as a low-latency baseline filter rather than a complete defence; downstream deterministic capability scopes, taint tracking, and human-approval gates enforce the hard boundary.
 
 **Layer 2: Input Sanitisation.** Layer 2 applies normalisation and sanitisation transformations to all inputs that have passed Layer 1's signature scan. Input sanitisation removes or neutralises structurally anomalous content — including anomalous Unicode sequences, homoglyph substitutions, zero-width characters, and encoding-layer obfuscations — that may be invisible at the surface level but designed to manipulate tokenisation or attention patterns in downstream model inference.
 
@@ -97,9 +97,9 @@ This pipeline architecture reflects a foundational design principle: that no sin
 
 ### Layers 7–9: Policy Enforcement and Cryptographic Assurance
 
-**Layer 7: Policy Evaluation Against Path History.** This layer represents MEF's most distinctive technical contribution. Layer 7 evaluates the proposed action not merely against static policy rules but against the entire sequence of actions taken by the agent within the current session — the action path. Path-dependent policy evaluation enables governance constraints that cannot be expressed in any single-action policy language. The formal apparatus underlying this layer is closely related to the path-dependent policy framework independently formalised by Kaptein et al. (arXiv:2603.16586, March 2026), though MEF's implementation was conceived and deployed in production code prior to that theoretical formalisation.
+**Layer 7: Policy Evaluation Against Path History.** Layer 7 evaluates proposed actions against the agent's preceding action sequence within the current session (forward-saga prerequisites and session taint state) rather than stateless single-request rules alone. This aligns with path-dependent policy evaluation formalised independently by Kaptein et al. (arXiv:2603.16586, March 2026).
 
-**Layer 8: Cryptographically Verified Action Authorisation & Outbound DLP.** For actions that pass all preceding layers, Layer 8 verifies the caller's cryptographic session token (compact 64-byte classical `Ed25519` for per-request 24h EVARs and 5m JIT session JWTs), strips client `Authorization`/`X-Cicada-*` headers, injects decrypted BYOK vault credentials over a DNS-pinned socket (`proxyTransport.DialContext`), and inspects outbound/inbound payloads for credential or PII exfiltration (`internal/output`).
+**Layer 8: Cryptographically Verified Action Authorisation & Outbound DLP.** For actions that pass preceding layers, Layer 8 verifies the caller's cryptographic session token (compact 64-byte classical `Ed25519` for per-request 24h EVARs and 5m JIT session JWTs), strips client `Authorization`/`X-Cicada-*` headers, dials upstream over a DNS-pinned socket (`proxyTransport.DialContext`), and inspects outbound/inbound payloads for known credential or PII patterns (`internal/output`). *(Note: `internal/auth/kms_proxy.go` provides AES-256-GCM BYOK envelope primitives, not inline credential injection on `/v1/agent/proxy`; see [`RELEASE_SCOPE.md`](../RELEASE_SCOPE.md) §3.)*
 
 **Layer 9: Immutable Audit Trail Generation.** Every action evaluated by the MEF pipeline generates a tamper-evident audit record appended to the agent's SHA-256 hash-chained audit trail (`internal/ledger`): each audit record incorporates the cryptographic SHA-256 hash of the preceding record.
 

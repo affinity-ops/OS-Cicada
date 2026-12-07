@@ -19,7 +19,7 @@ func main() {
 	fmt.Println("Cicada Licensing Authority - Enterprise License Minter")
 	fmt.Println("======================================================")
 
-	tenantID := flag.String("tenant", "", "Tenant ID (e.g., 'tenant_prod_001')")
+	tenantID := flag.String("tenant", "", "Tenant ID (e.g., 'BankOfAmerica_123')")
 	maxAgents := flag.Int("agents", 50, "Maximum number of agents allowed to register")
 	daysValid := flag.Int("days", 365, "Number of days until the license expires")
 	tier := flag.String("tier", "enterprise", "Service tier (e.g., enterprise, defense)")
@@ -96,6 +96,9 @@ func main() {
 	}
 
 	absPath, _ := filepath.Abs(outputFilename)
-	fmt.Printf("[+] Success! Enterprise License generated and signed with Ed25519 & ML-DSA-65.\n")
-	fmt.Printf("    File saved to: %s\n", absPath)
+	fmt.Printf("[+] Success! Enterprise License generated and signed with Ed25519 + %s", signedLicense.PqcSigAlg)
+	if signedLicense.SignatureSLHDSA != "" {
+		fmt.Printf(" + %s (cross-family)", signedLicense.SLHDSAAlg)
+	}
+	fmt.Printf(".\n    File saved to: %s\n", absPath)
 }

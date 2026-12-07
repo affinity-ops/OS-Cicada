@@ -8,17 +8,17 @@
 
 ## 1. Context & Architectural Challenge
 
-Cicada utilizes a dual-engine control plane:
-1. **Sentry Gateway (Go):** High-throughput, sub-millisecond network security proxy executing 15 sequential enforcement stages per request.
-2. **Core API (Laravel/PHP):** Management control plane, developer portal backchannel, organization management, and OAuth 2.0 / CIBA authentication workflows.
+Cicada uses two services that share a PostgreSQL cluster:
+1. **Sentry Gateway (Go):** HTTP and MCP policy proxy executing the 15-stage request lifecycle.
+2. **Core API (Laravel/PHP):** Management control plane, developer portal backchannel, organisation management, and OAuth 2.0 / CIBA workflows.
 
-Because both engines interact with the same underlying PostgreSQL cluster, an uncoordinated database schema leads to migration lockups, ambiguous column definitions, and cross-framework coupling.
+Because both services interact with the same PostgreSQL cluster, an uncoordinated schema risks migration lock contention, conflicting column definitions, and cross-framework coupling.
 
 ---
 
 ## 2. Decision: Strict Namespace & Table Ownership Isolation
 
-To preserve sub-millisecond execution in Go while maintaining Laravel Eloquent flexibility in the Core API, database tables are strictly partitioned into two domain namespaces:
+To keep Go data-plane queries decoupled from Laravel Eloquent migrations in the Core API, database tables are partitioned into two namespaces:
 
 ### A. The `sentry` Schema Namespace (Go Owned)
 - **Primary Owner:** `Sentry_Gateway` (`go-pgxpool`)

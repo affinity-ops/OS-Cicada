@@ -137,11 +137,21 @@ class DecisionBloc extends Cubit<DecisionState> {
       final signature = await ed25519Service.sign(signingPayload);
       final pubKey = await ed25519Service.getPublicKeyBase64();
 
-      // ── Sign with ML-DSA-65 (PQC hybrid) ──────────────────────────
-      // The ML-DSA-65 signature covers the exact same payload as Ed25519.
-      // The Gateway verifies both independently — if either fails, the
-      // decision is rejected (when PQC enforcement is active).
-      final mlDsaSignature = await mlDsaService.sign(signingPayload);
+      // ── Sign with PQC routine signature (ML-DSA-87 default, ML-DSA-65 legacy) ──
+      // Covers the exact same payload as Ed25519. The Gateway verifies both
+      // independently — if either fails, the decision is rejected.
+      final pqcSigAlg = mlDsaService.activeSigAlg;
+      final routinePqcSig = await mlDsaService.sign(signingPayload);
+      final mlDsa87Sig = pqcSigAlg == MlDsaService.algMlDsa87 ? routinePqcSig : '';
+      final mlDsa65Sig = pqcSigAlg == MlDsaService.algMlDsa65 ? routinePqcSig : '';
+
+      // ── Cross-family PQC step-up (FIPS 205 SLH-DSA-SHA2-128f) ──────────────
+      // Triggered on high-risk (risk_score >= 0.8), tainted, critical, or
+      // explicitly flagged holds so lattice + stateless-hash signatures both verify.
+      final stepUpRequired = alert.requiresStepUpPqc;
+      final slhDsaSig = stepUpRequired
+          ? await mlDsaService.signSlhDsa(signingPayload)
+          : '';
 
       // ── Get platform attestation token ────────────────────────────
       // The nonce is bound to the attestation token to prevent replay.
@@ -158,8 +168,13 @@ class DecisionBloc extends Cubit<DecisionState> {
         'hold_payload_hash': payloadHash,
         'payload_hash': payloadHash,
         'signature_ed25519': signature,
-        // ML-DSA-65 PQC signature (empty string if liboqs unavailable)
-        'signature_ml_dsa65': mlDsaSignature,
+        // Crypto-agile PQC signatures (ML-DSA-87 default, ML-DSA-65 legacy, SLH-DSA step-up)
+        'pqc_sig_alg': pqcSigAlg,
+        'signature_ml_dsa87': mlDsa87Sig,
+        'signature_ml_dsa65': mlDsa65Sig,
+        'signature_slh_dsa': slhDsaSig,
+        'slh_dsa_alg': slhDsaSig.isNotEmpty ? MlDsaService.algSlhDsaSha2128f : '',
+        'require_step_up_pqc': stepUpRequired,
         'ed25519_pub': pubKey,
         // Platform attestation token (Play Integrity / App Attest)
         'attestation_token': attestationToken,

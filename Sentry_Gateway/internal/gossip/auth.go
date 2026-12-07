@@ -11,10 +11,12 @@ import (
 // BatchAuth carries the authentication headers attached to an inbound gossip
 // batch (see shipCompressedBatch for the sending side).
 type BatchAuth struct {
-	NodeID   string // X-Gossip-Node-ID
-	EdSig    string // X-Gossip-Sig-Ed25519 (base64)
-	MLDSASig string // X-Gossip-Sig-MLDSA65 (base64), optional unless the peer has a PQC key
-	HMAC     string // X-Gossip-HMAC (hex), legacy shared-secret mode
+	NodeID     string // X-Gossip-Node-ID
+	EdSig      string // X-Gossip-Sig-Ed25519 (base64)
+	PqcSigAlg  string // X-Gossip-Sig-PQC-Alg ("ML-DSA-87" or "ML-DSA-65")
+	MLDSA87Sig string // X-Gossip-Sig-MLDSA87 (base64)
+	MLDSASig   string // X-Gossip-Sig-MLDSA65 (base64), legacy backward-compat
+	HMAC       string // X-Gossip-HMAC (hex), legacy shared-secret mode
 }
 
 // ErrGossipUnauthenticated is returned when a batch carries no acceptable
@@ -48,8 +50,19 @@ func AuthenticateBatch(payload []byte, a BatchAuth, reg *PeerRegistry, secret st
 		if peer == nil {
 			return "", fmt.Errorf("%w: unknown peer %q", ErrGossipUnauthenticated, a.NodeID)
 		}
-		if err := VerifyBatchSignature(payload, peer, a.EdSig, a.MLDSASig); err != nil {
+		pqcSig := a.MLDSASig
+		pqcAlg := a.PqcSigAlg
+		if a.MLDSA87Sig != "" {
+			pqcSig = a.MLDSA87Sig
+			if pqcAlg == "" {
+				pqcAlg = "ML-DSA-87"
+			}
+		}
+		if err := VerifyBatchSignatureAgile(payload, peer, a.EdSig, pqcAlg, pqcSig); err != nil {
 			return "", fmt.Errorf("%w: %v", ErrGossipUnauthenticated, err)
+		}
+		if peer.MlDsa87Pub != "" {
+			return "ed25519+ml-dsa-87", nil
 		}
 		if peer.MlDsa65Pub != "" {
 			return "ed25519+ml-dsa-65", nil

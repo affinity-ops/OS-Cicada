@@ -5,12 +5,15 @@ package crypto
 
 import (
 	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"time"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
+	"github.com/cloudflare/circl/sign/mldsa/mldsa87"
+	"github.com/cloudflare/circl/sign/slhdsa"
 )
 
 type LicenseClaims struct {
@@ -22,34 +25,74 @@ type LicenseClaims struct {
 	LicenseTier  string    `json:"license_tier"`   // "root" (for HQ) or "subsidiary" (for local gateways)
 	RootTenantID string    `json:"root_tenant_id"` // Mandatory if LicenseTier == "subsidiary", otherwise empty
 	MeshAccess   bool      `json:"mesh_access"`    // Whether this gateway can join the P2P gossip mesh
-	MeshTier     string    `json:"mesh_tier"`      // "standalone" (no mesh), "connected" (mesh + threat intel), "enterprise" (priority feeds)
+	MeshTier     string    `json:"mesh_tier"`      // "standalone", "connected", "enterprise"
 }
 
-// SignedLicense is the final artifact delivered to the customer (e.g., as a .lic file).
-// It uses a dual-signature (PQC Hybrid) architecture to ensure mathematical resistance 
-// against both classical supercomputers (via Ed25519) and future quantum computers (via ML-DSA-65).
+// SignedLicense is the signed license artifact (.lic) delivered to a gateway.
+// It carries a classical Ed25519 signature plus crypto-agile cross-family PQC
+// signatures (ML-DSA-87 FIPS 204 + SLH-DSA FIPS 205), with optional ML-DSA-65
+// retained for backward compatibility with older gateways.
 type SignedLicense struct {
-	// The raw, unencrypted JSON payload so the Gateway can read its configuration limits.
-	PayloadB64 string `json:"payload"` 
-	
-	// Classical cryptographic signature (FIPS 186-5)
+	PayloadB64       string `json:"payload"`
 	SignatureEd25519 string `json:"sig_ed25519"`
-	
-	// Post-Quantum cryptographic signature (NIST FIPS 204)
-	SignatureMLDSA65 string `json:"sig_mldsa65"`
+	PqcSigAlg        string `json:"pqc_sig_alg,omitempty"` // "ML-DSA-87" or "ML-DSA-65"
+	SignatureMLDSA87 string `json:"sig_mldsa87,omitempty"` // NIST FIPS 204 Category 5
+	SLHDSAAlg        string `json:"slh_dsa_alg,omitempty"` // e.g., "SLH-DSA-SHA2-256s" or "SLH-DSA-SHA2-128s"
+	SignatureSLHDSA  string `json:"sig_slh_dsa,omitempty"` // NIST FIPS 205 cross-family root signature
+	SignatureMLDSA65 string `json:"sig_mldsa65,omitempty"` // Legacy NIST FIPS 204 Category 3
 }
 
-// MintLicense takes the cleartext claims and the highly-secure master keys,
-// and generates a quantum-resistant signed license artifact.
+// ResolveSLHDSAID maps a canonical SLH-DSA algorithm string to a CIRCL ID.
+func ResolveSLHDSAID(alg string) (slhdsa.ID, error) {
+	if alg == "" {
+		alg = DefaultRootSLHDSAAlg
+	}
+	switch alg {
+	case "SLH-DSA-SHA2-256s":
+		return slhdsa.SHA2_256s, nil
+	case "SLH-DSA-SHA2-128s":
+		return slhdsa.SHA2_128s, nil
+	case "SLH-DSA-SHA2-128f":
+		return slhdsa.SHA2_128f, nil
+	default:
+		return 0, fmt.Errorf("unsupported SLH-DSA parameter set %q", alg)
+	}
+}
+
+// SignSLHDSABytes signs payload using an SLH-DSA private key (base64).
+func SignSLHDSABytes(alg, privKeyB64 string, payload []byte) (string, string, error) {
+	if alg == "" {
+		alg = DefaultRootSLHDSAAlg
+	}
+	id, err := ResolveSLHDSAID(alg)
+	if err != nil {
+		return "", "", err
+	}
+	privBytes, err := base64.StdEncoding.DecodeString(privKeyB64)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to decode slh-dsa private key: %w", err)
+	}
+	priv := slhdsa.PrivateKey{ID: id}
+	if err := priv.UnmarshalBinary(privBytes); err != nil {
+		return "", "", fmt.Errorf("failed to unpack slh-dsa private key: %w", err)
+	}
+	sig, err := slhdsa.SignRandomized(&priv, rand.Reader, slhdsa.NewMessage(payload), nil)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to generate %s signature: %w", alg, err)
+	}
+	return alg, base64.StdEncoding.EncodeToString(sig), nil
+}
+
+// MintLicense serializes claims and signs them with Ed25519 and all configured
+// post-quantum keys (ML-DSA-87 + SLH-DSA cross-family root, plus ML-DSA-65 if
+// present for backward compatibility).
 func MintLicense(claims LicenseClaims, keys *MasterKeyPair) (*SignedLicense, error) {
-	// 1. Serialize the claims into a canonical JSON payload.
-	// This exact byte slice is what the Sentry Gateway will reconstruct and verify.
 	payloadBytes, err := json.Marshal(claims)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal license claims: %w", err)
 	}
 
-	// 2. Decode the classical Ed25519 private key from the master vault.
+	// 1. Classical Ed25519 signature (always required)
 	edPrivBytes, err := base64.StdEncoding.DecodeString(keys.Ed25519PrivateKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode ed25519 private key: %w", err)
@@ -57,39 +100,66 @@ func MintLicense(claims LicenseClaims, keys *MasterKeyPair) (*SignedLicense, err
 	if len(edPrivBytes) != ed25519.PrivateKeySize {
 		return nil, fmt.Errorf("invalid ed25519 private key size")
 	}
-	edPriv := ed25519.PrivateKey(edPrivBytes)
+	sigEd25519 := ed25519.Sign(ed25519.PrivateKey(edPrivBytes), payloadBytes)
 
-	// 3. Generate the Classical Signature (Ed25519).
-	// This protects against current threats and ensures broad compatibility.
-	sigEd25519 := ed25519.Sign(edPriv, payloadBytes)
-
-	// 4. Decode the post-quantum ML-DSA-65 private key from the master vault.
-	mldsaPrivBytes, err := base64.StdEncoding.DecodeString(keys.MLDSA65PrivateKey)
-	if err != nil {
-		return nil, fmt.Errorf("failed to decode mldsa65 private key: %w", err)
-	}
-	if len(mldsaPrivBytes) != mldsa65.PrivateKeySize {
-		return nil, fmt.Errorf("invalid mldsa65 private key size")
-	}
-	
-	var mldsaPriv mldsa65.PrivateKey
-	mldsaPriv.Unpack((*[mldsa65.PrivateKeySize]byte)(mldsaPrivBytes))
-
-	// 5. Generate the Post-Quantum Signature (ML-DSA-65).
-	// This protects against Shor's Algorithm attacks from quantum computers.
-	// We pass 'nil' for context, 'false' for deterministic (use random noise),
-	// and slice the signature array.
-	var sigMLDSA65 [mldsa65.SignatureSize]byte
-	if err := mldsa65.SignTo(&mldsaPriv, payloadBytes, nil, false, sigMLDSA65[:]); err != nil {
-		return nil, fmt.Errorf("failed to generate mldsa65 signature: %w", err)
+	if keys.MLDSA87PrivateKey == "" && keys.MLDSA65PrivateKey == "" {
+		return nil, fmt.Errorf("refusing to mint classical-only license: at least one ML-DSA private key is required")
 	}
 
-	// 6. Package the final artifact for delivery.
-	license := &SignedLicense{
+	lic := &SignedLicense{
 		PayloadB64:       base64.StdEncoding.EncodeToString(payloadBytes),
 		SignatureEd25519: base64.StdEncoding.EncodeToString(sigEd25519),
-		SignatureMLDSA65: base64.StdEncoding.EncodeToString(sigMLDSA65[:]),
 	}
 
-	return license, nil
+	// 2. Primary PQC signature: ML-DSA-87 (FIPS 204 Category 5)
+	if keys.MLDSA87PrivateKey != "" {
+		privBytes, err := base64.StdEncoding.DecodeString(keys.MLDSA87PrivateKey)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decode mldsa87 private key: %w", err)
+		}
+		if len(privBytes) != mldsa87.PrivateKeySize {
+			return nil, fmt.Errorf("invalid mldsa87 private key size: got %d, expected %d", len(privBytes), mldsa87.PrivateKeySize)
+		}
+		var priv mldsa87.PrivateKey
+		priv.Unpack((*[mldsa87.PrivateKeySize]byte)(privBytes))
+		var sig [mldsa87.SignatureSize]byte
+		if err := mldsa87.SignTo(&priv, payloadBytes, nil, false, sig[:]); err != nil {
+			return nil, fmt.Errorf("failed to generate mldsa87 signature: %w", err)
+		}
+		lic.PqcSigAlg = "ML-DSA-87"
+		lic.SignatureMLDSA87 = base64.StdEncoding.EncodeToString(sig[:])
+	}
+
+	// 3. Cross-family PQC root signature: SLH-DSA (FIPS 205)
+	if keys.SLHDSAPrivateKey != "" {
+		slhAlg, slhSig, err := SignSLHDSABytes(keys.SLHDSAAlg, keys.SLHDSAPrivateKey, payloadBytes)
+		if err != nil {
+			return nil, err
+		}
+		lic.SLHDSAAlg = slhAlg
+		lic.SignatureSLHDSA = slhSig
+	}
+
+	// 4. Backward-compatible PQC signature: ML-DSA-65 (FIPS 204 Category 3)
+	if keys.MLDSA65PrivateKey != "" {
+		mldsaPrivBytes, err := base64.StdEncoding.DecodeString(keys.MLDSA65PrivateKey)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decode mldsa65 private key: %w", err)
+		}
+		if len(mldsaPrivBytes) != mldsa65.PrivateKeySize {
+			return nil, fmt.Errorf("invalid mldsa65 private key size")
+		}
+		var mldsaPriv mldsa65.PrivateKey
+		mldsaPriv.Unpack((*[mldsa65.PrivateKeySize]byte)(mldsaPrivBytes))
+		var sigMLDSA65 [mldsa65.SignatureSize]byte
+		if err := mldsa65.SignTo(&mldsaPriv, payloadBytes, nil, false, sigMLDSA65[:]); err != nil {
+			return nil, fmt.Errorf("failed to generate mldsa65 signature: %w", err)
+		}
+		lic.SignatureMLDSA65 = base64.StdEncoding.EncodeToString(sigMLDSA65[:])
+		if lic.PqcSigAlg == "" {
+			lic.PqcSigAlg = "ML-DSA-65"
+		}
+	}
+
+	return lic, nil
 }

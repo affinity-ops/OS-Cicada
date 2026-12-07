@@ -9,7 +9,8 @@
 #      cd liboqs && mkdir build-android && cd build-android
 #      cmake -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK/build/cmake/android.toolchain.cmake \
 #            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 \
-#            -DOQS_ENABLE_SIG_ML_DSA=ON -DOQS_ENABLE_KEM_ML_KEM=ON \
+#            -DOQS_ENABLE_SIG_ML_DSA=ON -DOQS_ENABLE_SIG_SLH_DSA=ON -DOQS_ENABLE_KEM_ML_KEM=ON \
+#            -DOQS_MINIMAL_BUILD="SIG_ml_dsa_65;SIG_ml_dsa_87;SIG_slh_dsa_pure_sha2_128f;KEM_ml_kem_768;KEM_ml_kem_1024" \
 #            -DCMAKE_BUILD_TYPE=Release ..
 #      cmake --build . --parallel
 #

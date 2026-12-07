@@ -1,16 +1,16 @@
-# Zero-Trust Compute: The Ephemeral Agent Kernel Firewall (EAKF)
+# Ephemeral Agent Kernel Firewall (EAKF) — Architectural Blueprint
 
-## Mitigating "The DevOps Wall" and Host-Level Lateral Movement
+## Scoping Host-Level Execution and Output Redaction
 
 **Classification:** Technical Blueprint & Architecture Design  
-**Author:** Patrick Matthews (Affinity Ops / Affinity Smart AI — `info@affinitysmartai.co.uk`)  
-**Status:** Architectural Blueprint — Subprocess Daemon + 3-Pass Deterministic State Sieve Implemented (`cmd/eakfd`); Firecracker microVMs & Kernel `TPROXY` Design-Only
+**Author:** Patrick Matthews (ASAI / Affinity Ops, UK — `info@affinitysmartai.co.uk`)  
+**Status:** Subprocess Daemon + 3-Pass Output Scrubber Implemented (`cmd/eakfd`); Firecracker microVMs & Kernel `TPROXY` Design-Only
 
 > [!IMPORTANT]
-> **Implemented vs. Designed Scope in `v1.0.3` ([`RELEASE_SCOPE.md`](../RELEASE_SCOPE.md)):**
-> * **Implemented in Code (`Sentry_Gateway/cmd/eakfd/main.go` & `internal/eakfd/scrub/scrub.go`):** A Go gRPC daemon over UNIX Domain Socket (`eakfd`) that executes code snippets in isolated subprocesses with temporary directories, hard execution timeouts, stripped environment variables, and the 3-pass Deterministic State Sieve (scrubbing 11 credential formats, RFC 1918/IMDSv2 IPs, and `.tfstate` blocks). The gateway decides server-side from the tool manifest (`req.EAKFEnabled`) whether to route through `eakfd` and fails closed (`503`) if the daemon is unreachable.
+> **Implemented vs. Design-Only Scope ([`RELEASE_SCOPE.md`](../RELEASE_SCOPE.md)):**
+> * **Implemented in Code (`Sentry_Gateway/cmd/eakfd/main.go` & `internal/eakfd/scrub/scrub.go`):** A Go gRPC daemon over UNIX Domain Socket (`eakfd`) that executes code snippets in isolated subprocesses with temporary directories, execution timeouts, stripped environment variables, and the 3-pass Deterministic State Sieve (scrubbing 11 credential formats, RFC 1918/IMDSv2 IPs, and `.tfstate` blocks). The gateway decides server-side from the tool manifest (`req.EAKFEnabled`) whether to route through `eakfd` and fails closed (`503`) if the daemon is unreachable.
 > * **Supplied by Kubernetes Deployment (`k8s/eakfd-sandbox-deployment.yaml` & `deploy/k8s/eakfd-networkpolicy.yaml`):** Kernel syscall isolation (`gVisor` `runsc` or `Kata Containers` `RuntimeClass`) and default-deny egress lockdown.
-> * **Design-Only Proposals in This Blueprint:** Bare-metal Firecracker microVM snapshot orchestration (§ 7.3) and Linux kernel `TPROXY` transparent socket interception described below are next-generation architectural design proposals and are not implemented in `cmd/eakfd`.  
+> * **Design-Only Proposals in This Blueprint:** Bare-metal Firecracker microVM snapshot orchestration (§ 7.3) and Linux kernel `TPROXY` transparent socket interception described below are architectural design proposals and are **not** implemented in `cmd/eakfd`.
 
 ---
 
@@ -216,17 +216,17 @@ To address this limitation, the EAKF scrubbing engine is positioned as a **compl
 
 ---
 
-## 6. Evaluation: Is this a great way to protect the network?
+## 6. Design Tradeoffs & Limitations
 
-### Why it is highly effective:
-*   **Shrinks the Blast Radius to Zero:** Because the code runs inside a microVM with a read-only root system and restricted CPU time, any malicious activity (e.g., shell injection, cryptomining, system deletions) executes within a throwaway container and vanishes upon termination.
-*   **Enforces Zero-Trust Internally:** Sentry Gateway already protects the boundary. EAKF extends that protection *inside* the execution runtime. Even if the agent is fully compromised, it cannot compromise the network it resides on because it has no pathway to communicate with the host.
-*   **Eliminates Credential Hoarding:** Since the firewall intercepts output and redacts all secrets before sending them to the agent, the agent's long-term memory or vector database cannot be poisoned with production database passwords or access keys.
+### Intended Security Properties (Design Target)
+*   **Reduced Blast Radius:** Running untrusted snippets inside a short-lived sandbox (subprocess + host `gVisor`/`Kata` runtime today, or microVM in the proposed design) limits host filesystem and network exposure compared to in-process execution.
+*   **Network Egress Separation:** Pairing `eakfd` with `network_mode: "none"` or `deploy/k8s/eakfd-networkpolicy.yaml` restricts lateral movement when the host CNI enforces network policies.
+*   **Reduced Secret Leakage Into Context:** Scrubbing known secret prefixes, private IPs, and `.tfstate` blocks before returning stdout reduces the risk of credentials entering agent context windows, though pattern scrubbing cannot catch arbitrary custom formats (see § 5.1).
 
-### Engineering & Performance Challenges:
-1.  **Startup Latency:** Standard Docker containers take 500ms to 2s to provision. Using Firecracker microVMs with snapshot-resumption reduces boot times to **< 5ms**, making the virtualization loop imperceptible to the agent's execution latency.
-2.  **Resource Overheads:** Spawns require host hypervisor access. In containerized edge environments (like Kubernetes nodes), running microVMs requires nested virtualization support, which must be configured in the underlying cloud host instances (e.g., AWS metal or GCP `.metal` machines).
-3.  **State Synchronization:** If the agent runs Terraform, the actual state must be stored securely *outside* the agent's view. The EAKF must write the `.tfstate` file directly to an air-gapped, encrypted S3 bucket, ensuring the agent only gets the execution logs.
+### Engineering & Operational Challenges:
+1.  **Startup Latency:** Standard container cold starts can take 500ms–2s. Firecracker snapshot resumption (design-only) targets lower startup latency, whereas the currently implemented `cmd/eakfd` uses subprocess isolation inside a pre-running container.
+2.  **Resource Overheads:** MicroVM designs require host KVM / nested virtualization support (e.g., bare-metal cloud instances), which is why the current Kubernetes manifests use `gVisor` / `Kata` `RuntimeClass` instead.
+3.  **State Synchronization:** For tools like Terraform, remote state must be stored outside the agent's direct view (e.g., encrypted S3/Consul backend) so the agent only receives scrubbed execution logs.
 
 ---
 
@@ -296,7 +296,7 @@ Because not every Cicada user deploys DevOps agents or has nested virtualization
     *   **Fail-Closed Unreachability Policy:** If `eakfd` is configured but unreachable (due to OOM, crash, or slow restart), the gateway enforces a strict **fail-closed** policy. Tool execution requests are blocked instantly, an error code is returned, and a high-severity action ledger event (`eakfd_unreachable_fail_closed`) is recorded.
 2.  **Option B: Compile-Time Build Tags:**
     *   **Architecture:** The EAKF code resides in `internal/plugins/eakf`. It is only compiled into Sentry Gateway if the build flag `make build-devops` (adding Go build tag `-tags devops`) is explicitly run.
-    *   **CI/CD & Testing Matrix Cost:** Introducing build tags splits compilation pathways. To prevent regression errors, the CI/CD pipeline must execute the entire 1,143-test suite against both build configurations (`go test ./...` and `go test -tags devops ./...`) on every commit.
+    *   **CI/CD & Testing Matrix Cost:** Introducing build tags splits compilation pathways, requiring CI to run the test suite against both build configurations (`go test ./...` and `go test -tags devops ./...`) on every commit.
     *   **Commercial SKU Tiering:** Build-time tagging provides a clean path for packaging the DevOps engine as a separate Enterprise SKU, allowing Affinity Ops to distribute specialized binaries to high-compliance buyers without shipping dormant hypervisor dependencies to standard customers.
 
 By packaging EAKF as an opt-in plugin, we protect standard gateway users from virtual-appliance overheads while providing enterprise customers with a drop-in sandbox engine.
@@ -425,20 +425,16 @@ For high-risk infrastructure actions (like a long-running Terraform apply) that 
 
 ---
 
-## 8. Regulatory Compliance Mapping (EU AI Act & FIPS)
+## 8. Regulatory Relevance (Technical Support Only)
 
-For enterprise buyers deploying autonomous agents in regulated sectors, EAKF serves as a core compliance control rather than just a security utility. In particular, it directly satisfies requirements under the **EU AI Act** (enforcement December 2027) for high-risk AI systems:
+The controls described in this blueprint are designed to provide technical support for engineering teams working toward obligations under the **EU AI Act** (Regulation (EU) 2024/1689, as amended by Regulation (EU) 2026/1744, with Annex III high-risk obligations applying from December 2027). This mapping is informational technical guidance and does **not** constitute legal conformity certification:
 
-*   **Article 9 (Risk Management System):** EAKF establishes a systematic mitigation pipeline to reduce and contain risks associated with autonomous code execution and cloud infrastructure mutations.
-*   **Article 13 (Transparency and provision of information to users):** The scrub telemetry returned by EAKF (e.g., `redacted_keys` and `redacted_ips`) provides a machine-readable, auditable trace detailing exactly what information was withheld from the agent and why, fulfilling transparency obligations.
-*   **Article 14 (Human Oversight):** By routing high-risk infrastructure changes or partial-apply failures through the **Aegis CIBA system**, EAKF guarantees that a biometric human-in-the-loop authorization gate is active for critical operations.
-*   **Article 15 (Accuracy, Robustness, and Cybersecurity):** EAKF prevents unauthorized agent actions, command injection bypasses, and host-network escapes by sandboxing all executions inside microVMs with strict egress network rules.
-*   **Article 17 (Quality Management System):** The edge ledger synchronizes detailed compliance verification logs of every code execution, including input payloads, risk scores, CIBA reviews, and output sanitization decisions.
+*   **Article 9 (Risk Management System):** Isolates code execution and constrains output returning to the agent loop.
+*   **Article 13 (Transparency):** Structured scrub telemetry (`redacted_keys`, `redacted_ips`) records what output patterns were withheld.
+*   **Article 14 (Human Oversight):** High-risk actions or partial-apply failures can be routed through payload-bound CIBA human approval.
+*   **Article 15 (Accuracy, Robustness, and Cybersecurity):** Subprocess/container sandboxing paired with Kubernetes `NetworkPolicy` reduces host-network exposure when properly deployed.
+*   **Article 12 / 17 (Logging & Quality Management):** Execution events and redaction outcomes are recorded in the hash-chained audit ledger.
 
-Additionally, EAKF's hybrid cryptographic architecture on the CIBA plane aligns with **NIST FIPS 204** guidelines, ensuring long-term record immutability against both classical and post-quantum threat actors.
+## 9. Summary
 
----
-
-## 9. Conclusion
-
-The **Ephemeral Agent Kernel Firewall** represents the future of secure autonomous DevOps. By transitioning from a perimeter-only network proxy to a compute-level isolation harness, Cicada ensures that even if an agent is manipulated into deploying malicious configurations or running destructive scripts, the threat is isolated, scrubbed, and terminated in real-time.
+`cmd/eakfd` provides an isolated UNIX-socket subprocess daemon and a 3-pass output scrubber today, relying on host container runtimes (`gVisor`/`Kata`) and Kubernetes `NetworkPolicy` for kernel and network isolation. Firecracker microVM snapshots and kernel `TPROXY` interception remain design proposals documented here for future work.

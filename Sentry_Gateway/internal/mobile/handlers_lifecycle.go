@@ -16,12 +16,100 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/asai/cicada/sentry/pkg/pqc"
 )
+
+// DevicePQCKeys holds the enrolled post-quantum public keys for a paired device.
+type DevicePQCKeys struct {
+	PqcSigAlg    string
+	MlDsa87Pub   string
+	SlhDsaPub    string
+	MlDsa65Pub   string
+	MlKem1024Pub string
+	MlKem768Pub  string
+}
+
+// shouldRequireStepUp returns true when a CIBA hold requires cross-family
+// PQC step-up verification (ML-DSA-87 + SLH-DSA-SHA2-128f).
+func shouldRequireStepUp(riskScore float64, riskReason string, explicitFlag bool) bool {
+	if explicitFlag || riskScore >= 0.8 {
+		return true
+	}
+	lower := strings.ToLower(riskReason)
+	return strings.Contains(lower, "taint") || strings.Contains(lower, "exfil") || strings.Contains(lower, "critical")
+}
+
+// verifyAgileDecisionSignature enforces crypto-agile PQC verification and
+// cross-family SLH-DSA step-up for CIBA mobile decisions.
+func verifyAgileDecisionSignature(
+	signingPayload string,
+	keys DevicePQCKeys,
+	d BatchDecision,
+	requireStepUp bool,
+	enforcePQC bool,
+) error {
+	hasPQCKey := keys.MlDsa87Pub != "" || keys.MlDsa65Pub != ""
+	stepUpRequired := requireStepUp || d.RequireStepUpPQC || d.SignatureSlhDsa != ""
+
+	if !hasPQCKey && !enforcePQC && !stepUpRequired {
+		if d.SignatureMlDsa87 != "" || d.SignatureMlDsa65 != "" || d.SignatureSlhDsa != "" {
+			return fmt.Errorf("PQC signature provided but no public key registered — re-pair required")
+		}
+		return nil
+	}
+
+	if !hasPQCKey {
+		return fmt.Errorf("PQC public key not registered — classical-only approval rejected under fail-closed PQC enforcement")
+	}
+
+	var primaryAlg, primaryPub, primarySig string
+	if keys.MlDsa87Pub != "" {
+		primaryAlg = pqc.AlgMLDSA87
+		primaryPub = keys.MlDsa87Pub
+		primarySig = d.SignatureMlDsa87
+		if primarySig == "" {
+			return fmt.Errorf("ML-DSA-87 signature required — hybrid PQC downgrade rejected")
+		}
+	} else {
+		primaryAlg = pqc.AlgMLDSA65
+		primaryPub = keys.MlDsa65Pub
+		primarySig = d.SignatureMlDsa65
+		if primarySig == "" {
+			return fmt.Errorf("ML-DSA-65 signature required — hybrid PQC downgrade rejected")
+		}
+	}
+
+	if stepUpRequired {
+		slhAlg := d.SlhDsaAlg
+		if slhAlg == "" {
+			slhAlg = pqc.DefaultStepUpSigAlg
+		}
+		if keys.SlhDsaPub == "" {
+			return fmt.Errorf("SLH-DSA public key not registered — cross-family step-up requires re-pair")
+		}
+		if d.SignatureSlhDsa == "" {
+			return fmt.Errorf("SLH-DSA step-up signature required for high-risk or tainted hold")
+		}
+		if err := pqc.VerifyCrossFamily(
+			primaryAlg, primaryPub, primarySig,
+			slhAlg, keys.SlhDsaPub, d.SignatureSlhDsa,
+			[]byte(signingPayload), nil,
+		); err != nil {
+			return fmt.Errorf("cross-family PQC verification failed: %w", err)
+		}
+		return nil
+	}
+
+	if err := pqc.VerifyAgile(primaryAlg, primaryPub, []byte(signingPayload), nil, primarySig); err != nil {
+		return fmt.Errorf("%s signature verification failed: %w", primaryAlg, err)
+	}
+	return nil
+}
 
 // verifyHeartbeatPoP verifies an Ed25519 proof-of-possession signature over
 // "heartbeat:<ed25519_pub>:<timestamp>" within a +/-5 minute clock-skew window.
@@ -218,18 +306,26 @@ func HandleHeartbeat(w http.ResponseWriter, r *http.Request) {
 					&payloadPreview, &expiresAt, &createdAt, &holdPayloadHash); err != nil {
 					continue
 				}
+				reasonStr := ""
+				if riskReason != nil {
+					reasonStr = *riskReason
+				}
+				stepUp := shouldRequireStepUp(riskScore, reasonStr, false)
+				tainted := strings.Contains(strings.ToLower(reasonStr), "taint")
 				alert := map[string]any{
-					"hold_ref":          holdRef,
-					"agent_name":        agentName,
-					"action_detail":     actionSummary,
-					"action_type":       "hitl/hold",
-					"trust_score":       1.0 - riskScore,
-					"severity":          "critical",
-					"velocity":          "HIGH",
-					"expires_at":        expiresAt.Format(time.RFC3339),
-					"created_at":        createdAt.Format(time.RFC3339),
-					"hold_payload_hash": holdPayloadHash,
-					"payload_hash":      holdPayloadHash,
+					"hold_ref":            holdRef,
+					"agent_name":          agentName,
+					"action_detail":       actionSummary,
+					"action_type":         "hitl/hold",
+					"trust_score":         1.0 - riskScore,
+					"severity":            "critical",
+					"velocity":            "HIGH",
+					"require_step_up_pqc": stepUp,
+					"tainted":             tainted,
+					"expires_at":          expiresAt.Format(time.RFC3339),
+					"created_at":          createdAt.Format(time.RFC3339),
+					"hold_payload_hash":   holdPayloadHash,
+					"payload_hash":        holdPayloadHash,
 				}
 				if targetURL != nil {
 					alert["action_target"] = *targetURL
@@ -273,12 +369,13 @@ func HandleHoldPayload(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 
-	// ── Verify the device is active ───────────────────────────────────────
-	var deviceStatus string
+	// ── Verify the device is active & load KEM capabilities ──────────────
+	var deviceStatus, mlKem1024Pub, mlKem768Pub string
 	err := DB.QueryRow(ctx,
-		`SELECT status FROM mobile_devices WHERE ed25519_pub = $1`,
+		`SELECT status, COALESCE(ml_kem1024_pub, ''), COALESCE(ml_kem768_pub, '')
+		 FROM mobile_devices WHERE ed25519_pub = $1`,
 		deviceFingerprint,
-	).Scan(&deviceStatus)
+	).Scan(&deviceStatus, &mlKem1024Pub, &mlKem768Pub)
 	if err != nil || deviceStatus != "active" {
 		writeError(w, "device not found or not active", http.StatusForbidden)
 		return
@@ -296,16 +393,37 @@ func HandleHoldPayload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	log.Printf("[MOBILE] Hold payload served: hold=%s device=%s",
-		holdRef, shortPub(deviceFingerprint))
+	var riskScore float64
+	var riskReason *string
+	_ = DB.QueryRow(ctx,
+		`SELECT COALESCE(risk_score, 0), risk_reason FROM ciba_authorization_requests WHERE trace_id = $1`,
+		holdRef,
+	).Scan(&riskScore, &riskReason)
+	reasonStr := ""
+	if riskReason != nil {
+		reasonStr = *riskReason
+	}
+	requireStepUp := shouldRequireStepUp(riskScore, reasonStr, false)
+
+	mlKemAlg := ""
+	if mlKem1024Pub != "" {
+		mlKemAlg = pqc.AlgMLKEM1024
+	} else if mlKem768Pub != "" {
+		mlKemAlg = pqc.AlgMLKEM768
+	}
+
+	log.Printf("[MOBILE] Hold payload served: hold=%s device=%s kem=%s step_up_pqc=%v",
+		holdRef, shortPub(deviceFingerprint), mlKemAlg, requireStepUp)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"encrypted": true,
+		"encrypted":           true,
+		"require_step_up_pqc": requireStepUp,
 		"payload": map[string]string{
 			"ciphertext":        ciphertext,
 			"ephemeral_pub":     ephemeralPub,
 			"nonce":             nonce,
-			"ml_kem_ciphertext": "", // Phase PQ: stub for ML-KEM-768
+			"ml_kem_alg":        mlKemAlg,
+			"ml_kem_ciphertext": "", // Phase PQ: populated when KEM encapsulation is stored
 		},
 	})
 }
@@ -381,7 +499,7 @@ func HandleBatchDecisions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	enforceAttestation := os.Getenv("CICADA_ENFORCE_ATTESTATION") == "true"
-	enforcePQC := os.Getenv("CICADA_ENFORCE_PQC") == "true"
+	enforcePQC := pqc.EnforcePQC()
 
 	results := make([]map[string]any, 0, len(decisions))
 
@@ -412,13 +530,18 @@ func HandleBatchDecisions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// ── Step 1: Verify device is active and load tenant_id + ml_dsa65_pub ──
-		var deviceStatus, deviceTenantID, mlDsaPub string
+		// ── Step 1: Verify device is active and load tenant_id + PQC keys ──
+		var deviceStatus, deviceTenantID string
+		var devKeys DevicePQCKeys
 		err := DB.QueryRow(ctx,
-			`SELECT status, COALESCE(tenant_id, ''), COALESCE(ml_dsa65_pub, '')
+			`SELECT status, COALESCE(tenant_id, ''),
+			        COALESCE(pqc_sig_alg, ''),
+			        COALESCE(ml_dsa87_pub, ''),
+			        COALESCE(slh_dsa_pub, ''),
+			        COALESCE(ml_dsa65_pub, '')
 			 FROM mobile_devices WHERE ed25519_pub = $1`,
 			d.Ed25519Pub,
-		).Scan(&deviceStatus, &deviceTenantID, &mlDsaPub)
+		).Scan(&deviceStatus, &deviceTenantID, &devKeys.PqcSigAlg, &devKeys.MlDsa87Pub, &devKeys.SlhDsaPub, &devKeys.MlDsa65Pub)
 		if err != nil || deviceStatus != "active" {
 			result["error"] = "device not active"
 			results = append(results, result)
@@ -483,19 +606,32 @@ func HandleBatchDecisions(w http.ResponseWriter, r *http.Request) {
 		}
 		signingPayload = verifiedSigPayload
 
-		// ── Step 2b: Strict Hybrid ML-DSA-65 PQC verification ─────────────
-		// Enforces strict logical AND (Ed25519 AND ML-DSA-65) whenever the
-		// device has an enrolled ml_dsa65_pub OR CICADA_ENFORCE_PQC=true.
-		if pqcErr := verifyHybridDecisionSignature(signingPayload, mlDsaPub, d.SignatureMlDsa65, enforcePQC); pqcErr != nil {
+		// ── Step 2b: Strict Crypto-Agile + Cross-Family PQC verification ──
+		// Enforces fail-closed PQC (pqc.EnforcePQC()), ML-DSA-87 default with
+		// ML-DSA-65 backward compatibility (unless CICADA_MIN_PQC_LEVEL=87),
+		// and independent SLH-DSA (FIPS 205) step-up for high-risk/tainted holds.
+		var holdRiskScore float64
+		var holdRiskReason *string
+		_ = DB.QueryRow(ctx,
+			`SELECT COALESCE(risk_score, 0), risk_reason FROM ciba_authorization_requests WHERE trace_id = $1`,
+			d.HoldRef,
+		).Scan(&holdRiskScore, &holdRiskReason)
+		holdReasonStr := ""
+		if holdRiskReason != nil {
+			holdReasonStr = *holdRiskReason
+		}
+		requireStepUp := shouldRequireStepUp(holdRiskScore, holdReasonStr, d.RequireStepUpPQC)
+
+		if pqcErr := verifyAgileDecisionSignature(signingPayload, devKeys, d, requireStepUp, enforcePQC); pqcErr != nil {
 			log.Printf("[MOBILE][PQC] DENIED: hold=%s device=%s err=%v",
 				d.HoldRef, shortPub(d.Ed25519Pub), pqcErr)
 			result["error"] = pqcErr.Error()
 			results = append(results, result)
 			continue
 		}
-		if mlDsaPub != "" {
-			log.Printf("[MOBILE][PQC] ML-DSA-65 verification PASSED: hold=%s device=%s",
-				d.HoldRef, shortPub(d.Ed25519Pub))
+		if devKeys.MlDsa87Pub != "" || devKeys.MlDsa65Pub != "" {
+			log.Printf("[MOBILE][PQC] Verification PASSED: hold=%s device=%s alg=%s step_up=%v",
+				d.HoldRef, shortPub(d.Ed25519Pub), devKeys.PqcSigAlg, requireStepUp || d.SignatureSlhDsa != "")
 		}
 
 		// ── Step 3: Verify hold exists, is pending & unexpired, bound to device/tenant, and matches hash ──

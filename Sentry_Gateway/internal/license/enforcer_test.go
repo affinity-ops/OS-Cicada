@@ -4,9 +4,15 @@
 package license
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/asai/cicada/sentry/pkg/pqc"
 )
 
 func TestMeshAllowed(t *testing.T) {
@@ -208,5 +214,116 @@ func TestRuntimeExpiryAndIssuedAtSkew(t *testing.T) {
 	}
 	if err := ValidateClaims(badSub, now); err == nil {
 		t.Fatal("ValidateClaims MUST reject subsidiary license missing RootTenantID")
+	}
+}
+
+func TestVerifySignedLicense_CrossFamilyAndBackwardCompat(t *testing.T) {
+	now := time.Now().UTC()
+	claims := LicenseClaims{
+		TenantID:   "acme-pqc",
+		MaxAgents:  250,
+		IssuedAt:   now.Add(-time.Minute),
+		ExpiresAt:  now.Add(24 * time.Hour),
+		Tier:       "enterprise",
+		MeshAccess: true,
+		MeshTier:   "enterprise",
+	}
+	payload, _ := json.Marshal(claims)
+
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+	edSig := base64.StdEncoding.EncodeToString(ed25519.Sign(edPriv, payload))
+
+	pub87, priv87, err := pqc.GenerateMLDSA87Keypair()
+	if err != nil {
+		t.Fatalf("GenerateMLDSA87Keypair: %v", err)
+	}
+	sig87, err := pqc.SignMLDSA87(priv87, payload)
+	if err != nil {
+		t.Fatalf("SignMLDSA87: %v", err)
+	}
+
+	slhPub, slhPriv, err := pqc.GenerateSLHDSAKeypair(pqc.AlgSLHDSASHA2128f)
+	if err != nil {
+		t.Fatalf("GenerateSLHDSAKeypair: %v", err)
+	}
+	slhSig, err := pqc.SignSLHDSA(pqc.AlgSLHDSASHA2128f, slhPriv, payload)
+	if err != nil {
+		t.Fatalf("SignSLHDSA: %v", err)
+	}
+
+	pub65, priv65, err := pqc.GenerateMLDSA65Keypair()
+	if err != nil {
+		t.Fatalf("GenerateMLDSA65Keypair: %v", err)
+	}
+	sig65, err := pqc.SignMLDSA65(priv65, payload)
+	if err != nil {
+		t.Fatalf("SignMLDSA65: %v", err)
+	}
+
+	keys := MasterPublicKeys{
+		Ed25519Pub: base64.StdEncoding.EncodeToString(edPub),
+		MLDSA87Pub: pub87,
+		MLDSA65Pub: pub65,
+		SLHDSAPub:  slhPub,
+		SLHDSAAlg:  pqc.AlgSLHDSASHA2128f,
+	}
+
+	validLic := &SignedLicense{
+		PayloadB64:       base64.StdEncoding.EncodeToString(payload),
+		SignatureEd25519: edSig,
+		PqcSigAlg:        pqc.AlgMLDSA87,
+		SignatureMLDSA87: sig87,
+		SLHDSAAlg:        pqc.AlgSLHDSASHA2128f,
+		SignatureSLHDSA:  slhSig,
+	}
+	got, err := VerifySignedLicense(validLic, keys, now)
+	if err != nil || got.TenantID != "acme-pqc" {
+		t.Fatalf("expected valid cross-family license to pass, got %+v err=%v", got, err)
+	}
+
+	badSLH, _ := pqc.SignSLHDSA(pqc.AlgSLHDSASHA2128f, slhPriv, []byte("other"))
+	tamperedSLH := *validLic
+	tamperedSLH.SignatureSLHDSA = badSLH
+	if _, err := VerifySignedLicense(&tamperedSLH, keys, now); err == nil {
+		t.Fatal("expected rejection when SLH-DSA root signature fails")
+	}
+
+	bad87, _ := pqc.SignMLDSA87(priv87, []byte("other"))
+	tampered87 := *validLic
+	tampered87.SignatureMLDSA87 = bad87
+	if _, err := VerifySignedLicense(&tampered87, keys, now); err == nil {
+		t.Fatal("expected rejection when ML-DSA-87 signature fails")
+	}
+
+	classicalLic := &SignedLicense{
+		PayloadB64:       base64.StdEncoding.EncodeToString(payload),
+		SignatureEd25519: edSig,
+	}
+	if _, err := VerifySignedLicense(classicalLic, MasterPublicKeys{
+		Ed25519Pub: keys.Ed25519Pub,
+		MLDSA65Pub: pub65,
+	}, now); err == nil {
+		t.Fatal("expected classical-only license to be REJECTED")
+	}
+
+	legacyLic := &SignedLicense{
+		PayloadB64:       base64.StdEncoding.EncodeToString(payload),
+		SignatureEd25519: edSig,
+		SignatureMLDSA65: sig65,
+	}
+	legacyKeys := MasterPublicKeys{
+		Ed25519Pub: keys.Ed25519Pub,
+		MLDSA65Pub: pub65,
+	}
+	t.Setenv("CICADA_MIN_PQC_LEVEL", "")
+	if _, err := VerifySignedLicense(legacyLic, legacyKeys, now); err != nil {
+		t.Fatalf("legacy ML-DSA-65 license should pass by default: %v", err)
+	}
+	t.Setenv("CICADA_MIN_PQC_LEVEL", "87")
+	if _, err := VerifySignedLicense(legacyLic, legacyKeys, now); err == nil {
+		t.Fatal("legacy ML-DSA-65 license MUST be rejected when CICADA_MIN_PQC_LEVEL=87")
 	}
 }

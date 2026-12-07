@@ -53,17 +53,20 @@ import (
 
 // MeshNode represents a registered gateway node in the mesh.
 type MeshNode struct {
-	NodeID      string `json:"node_id"`
-	TenantID    string `json:"tenant_id"`
-	Endpoint    string `json:"endpoint"`               // Gossip receive URL
-	Ed25519Pub  string `json:"ed25519_pub"`             // Base64 Ed25519 public key
-	MlDsa65Pub  string `json:"ml_dsa65_pub,omitempty"`  // Base64 ML-DSA-65 public key (optional)
-	LicenseTier string `json:"license_tier"`            // "starter", "professional", "enterprise"
-	Version     string `json:"version"`                 // Gateway version string
-	Region      string `json:"region,omitempty"`        // Optional region hint
+	NodeID       string    `json:"node_id"`
+	TenantID     string    `json:"tenant_id"`
+	Endpoint     string    `json:"endpoint"`                // Gossip receive URL
+	Ed25519Pub   string    `json:"ed25519_pub"`             // Base64 Ed25519 public key
+	PqcSigAlg    string    `json:"pqc_sig_alg,omitempty"`   // "ML-DSA-87" (default) or "ML-DSA-65"
+	MlDsa87Pub   string    `json:"ml_dsa87_pub,omitempty"`  // Base64 ML-DSA-87 public key (2592B)
+	SlhDsaPub    string    `json:"slh_dsa_pub,omitempty"`   // Base64 SLH-DSA public key (32B or 64B)
+	MlDsa65Pub   string    `json:"ml_dsa65_pub,omitempty"`  // Base64 ML-DSA-65 public key (1952B, legacy)
+	LicenseTier  string    `json:"license_tier"`            // "starter", "professional", "enterprise"
+	Version      string    `json:"version"`                 // Gateway version string
+	Region       string    `json:"region,omitempty"`        // Optional region hint
 	RegisteredAt time.Time `json:"registered_at"`
 	LastSeenAt   time.Time `json:"last_seen_at"`
-	MeshEnabled  bool      `json:"mesh_enabled"`        // Whether this node opts in to threat sharing
+	MeshEnabled  bool      `json:"mesh_enabled"`            // Whether this node opts in to threat sharing
 }
 
 // ThreatSignal is the anonymised threat intelligence signal relayed through the directory.
@@ -84,6 +87,9 @@ type RegisterRequest struct {
 	TenantID    string `json:"tenant_id"`
 	Endpoint    string `json:"endpoint"`
 	Ed25519Pub  string `json:"ed25519_pub"`
+	PqcSigAlg   string `json:"pqc_sig_alg,omitempty"`
+	MlDsa87Pub  string `json:"ml_dsa87_pub,omitempty"`
+	SlhDsaPub   string `json:"slh_dsa_pub,omitempty"`
 	MlDsa65Pub  string `json:"ml_dsa65_pub,omitempty"`
 	LicenseTier string `json:"license_tier"`
 	Version     string `json:"version"`
@@ -256,8 +262,11 @@ var (
 )
 
 const (
-	ed25519PubLen = 32
-	mlDsa65PubLen = 1952
+	ed25519PubLen    = 32
+	mlDsa65PubLen    = 1952
+	mlDsa87PubLen    = 2592
+	slhDsa128PubLen  = 32
+	slhDsa256PubLen  = 64
 )
 
 type Server struct {
@@ -402,11 +411,26 @@ func validateRegisterRequest(req *RegisterRequest, allowInsecure bool) error {
 	if err != nil || len(pub) != ed25519PubLen {
 		return fmt.Errorf("ed25519_pub must be base64 of exactly %d bytes", ed25519PubLen)
 	}
+	if req.MlDsa87Pub != "" {
+		mp, err := base64.StdEncoding.DecodeString(req.MlDsa87Pub)
+		if err != nil || len(mp) != mlDsa87PubLen {
+			return fmt.Errorf("ml_dsa87_pub must be base64 of exactly %d bytes", mlDsa87PubLen)
+		}
+	}
+	if req.SlhDsaPub != "" {
+		sp, err := base64.StdEncoding.DecodeString(req.SlhDsaPub)
+		if err != nil || (len(sp) != slhDsa128PubLen && len(sp) != slhDsa256PubLen) {
+			return fmt.Errorf("slh_dsa_pub must be base64 of %d or %d bytes", slhDsa128PubLen, slhDsa256PubLen)
+		}
+	}
 	if req.MlDsa65Pub != "" {
 		mp, err := base64.StdEncoding.DecodeString(req.MlDsa65Pub)
 		if err != nil || len(mp) != mlDsa65PubLen {
 			return fmt.Errorf("ml_dsa65_pub must be base64 of exactly %d bytes", mlDsa65PubLen)
 		}
+	}
+	if req.PqcSigAlg != "" && req.PqcSigAlg != "ML-DSA-87" && req.PqcSigAlg != "ML-DSA-65" {
+		return fmt.Errorf("pqc_sig_alg must be ML-DSA-87 or ML-DSA-65")
 	}
 	if !allowedTiers[req.LicenseTier] {
 		return fmt.Errorf("license_tier must be one of starter, professional, enterprise")
@@ -478,11 +502,23 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	pqcAlg := req.PqcSigAlg
+	if pqcAlg == "" {
+		if req.MlDsa87Pub != "" {
+			pqcAlg = "ML-DSA-87"
+		} else if req.MlDsa65Pub != "" {
+			pqcAlg = "ML-DSA-65"
+		}
+	}
+
 	node := &MeshNode{
 		NodeID:      req.NodeID,
 		TenantID:    req.TenantID,
 		Endpoint:    req.Endpoint,
 		Ed25519Pub:  req.Ed25519Pub,
+		PqcSigAlg:   pqcAlg,
+		MlDsa87Pub:  req.MlDsa87Pub,
+		SlhDsaPub:   req.SlhDsaPub,
 		MlDsa65Pub:  req.MlDsa65Pub,
 		LicenseTier: req.LicenseTier,
 		Version:     req.Version,
@@ -494,8 +530,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
 	}
-	log.Printf("[MESH] Registered node %s (tenant: %s, tier: %s, pqc: %v, mesh: %v)",
-		req.NodeID, req.TenantID, req.LicenseTier, req.MlDsa65Pub != "", req.MeshEnabled)
+	log.Printf("[MESH] Registered node %s (tenant: %s, tier: %s, pqc_alg: %s, mesh: %v)",
+		req.NodeID, req.TenantID, req.LicenseTier, pqcAlg, req.MeshEnabled)
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":     "registered",
@@ -566,6 +602,9 @@ func (s *Server) handlePeers(w http.ResponseWriter, r *http.Request) {
 		TenantID   string `json:"tenant_id"`
 		Endpoint   string `json:"endpoint"`
 		Ed25519Pub string `json:"ed25519_pub"`
+		PqcSigAlg  string `json:"pqc_sig_alg,omitempty"`
+		MlDsa87Pub string `json:"ml_dsa87_pub,omitempty"`
+		SlhDsaPub  string `json:"slh_dsa_pub,omitempty"`
 		MlDsa65Pub string `json:"ml_dsa65_pub,omitempty"`
 		Region     string `json:"region,omitempty"`
 	}
@@ -577,6 +616,9 @@ func (s *Server) handlePeers(w http.ResponseWriter, r *http.Request) {
 			TenantID:   p.TenantID,
 			Endpoint:   p.Endpoint,
 			Ed25519Pub: p.Ed25519Pub,
+			PqcSigAlg:  p.PqcSigAlg,
+			MlDsa87Pub: p.MlDsa87Pub,
+			SlhDsaPub:  p.SlhDsaPub,
 			MlDsa65Pub: p.MlDsa65Pub,
 			Region:     p.Region,
 		}

@@ -39,11 +39,14 @@ type Payload struct {
 	Metadata               map[string]string `json:"metadata,omitempty"`
 
 	// Mesh enrollment fields (Phase 4)
-	MeshEnabled            bool              `json:"mesh_enabled,omitempty"`
-	Ed25519Pub             string            `json:"ed25519_pub,omitempty"`
-	MlDsa65Pub             string            `json:"ml_dsa65_pub,omitempty"`
-	ThreatSignalCount      int               `json:"threat_signal_count,omitempty"`
-	MeshPeerCount          int               `json:"mesh_peer_count,omitempty"`
+	MeshEnabled       bool   `json:"mesh_enabled,omitempty"`
+	Ed25519Pub        string `json:"ed25519_pub,omitempty"`
+	PqcSigAlg         string `json:"pqc_sig_alg,omitempty"`
+	MlDsa87Pub        string `json:"ml_dsa87_pub,omitempty"`
+	SlhDsaPub         string `json:"slh_dsa_pub,omitempty"`
+	MlDsa65Pub        string `json:"ml_dsa65_pub,omitempty"`
+	ThreatSignalCount int    `json:"threat_signal_count,omitempty"`
+	MeshPeerCount     int    `json:"mesh_peer_count,omitempty"`
 }
 
 // Directives is the JSON response the home server sends back inside the heartbeat ACK.
@@ -65,6 +68,9 @@ type MeshPeerDirective struct {
 	TenantID   string `json:"tenant_id"`
 	Endpoint   string `json:"endpoint"`
 	Ed25519Pub string `json:"ed25519_pub"`
+	PqcSigAlg  string `json:"pqc_sig_alg,omitempty"`
+	MlDsa87Pub string `json:"ml_dsa87_pub,omitempty"`
+	SlhDsaPub  string `json:"slh_dsa_pub,omitempty"`
 	MlDsa65Pub string `json:"ml_dsa65_pub,omitempty"`
 }
 
@@ -94,7 +100,10 @@ type Deps struct {
 	// Mesh enrollment deps (Phase 4)
 	MeshEnabled       bool
 	Ed25519PubB64     string // Base64-encoded Ed25519 public key
-	MlDsa65PubB64     string // Base64-encoded ML-DSA-65 public key (empty if PQC not configured)
+	PqcSigAlg         string // "ML-DSA-87" (default) or "ML-DSA-65"
+	MlDsa87PubB64     string // Base64-encoded ML-DSA-87 public key
+	SlhDsaPubB64      string // Base64-encoded SLH-DSA public key (optional)
+	MlDsa65PubB64     string // Base64-encoded ML-DSA-65 public key (legacy compat)
 	ThreatSignalCount func() int
 	MeshPeerCount     func() int
 	OnMeshPeers       func(peers []MeshPeerDirective) // Called when directory returns new peers
@@ -246,6 +255,9 @@ func (w *Worker) beat(ctx context.Context) {
 	if w.deps.MeshEnabled {
 		p.MeshEnabled = true
 		p.Ed25519Pub = w.deps.Ed25519PubB64
+		p.PqcSigAlg = w.deps.PqcSigAlg
+		p.MlDsa87Pub = w.deps.MlDsa87PubB64
+		p.SlhDsaPub = w.deps.SlhDsaPubB64
 		p.MlDsa65Pub = w.deps.MlDsa65PubB64
 		if w.deps.ThreatSignalCount != nil {
 			p.ThreatSignalCount = w.deps.ThreatSignalCount()
